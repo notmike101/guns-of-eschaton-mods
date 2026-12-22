@@ -22,7 +22,12 @@ build lock) is unchanged from 1.2.
 - To build from source: Visual Studio 2022 BuildTools (x64). Build
   dependencies are pinned under `.deps/` (RE-UE4SS v4.0.0 headers, imgui
   1.92.1, ImGuiColorTextEdit 1.2.0, fmt 11.2.0, plus a layout-neutral
-  `GUI/Tab` stub for the unfetchable LiveView submodule).
+  `GUI/Tab` stub for the unfetchable LiveView submodule). The vendored
+  third-party components are not tracked in the source repository:
+  restore them at those pinned versions from their upstream projects
+  before building. The `GUI/Tab` stub IS tracked (`.deps/stubs/`); the
+  import lib and export dumps are regenerated from the installed game's
+  `UE4SS.dll` on every build.
 
 ## Install
 

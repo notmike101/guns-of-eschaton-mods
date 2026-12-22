@@ -9,8 +9,9 @@
 *.pdb
 *.ilk
 
-# Vendored third-party build dependencies. Not tracked: re-fetch per mod
-# README. Exception: .deps/stubs/ is first-party (not fetchable from
+# Vendored third-party build dependencies: local build prerequisites,
+# not part of this source repo (pinned versions are listed in the mod
+# README). Exception: .deps/stubs/ is first-party (not fetchable from
 # upstream) and is force-tracked with `git add -f`.
 .deps/
 
