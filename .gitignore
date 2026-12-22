@@ -9,10 +9,11 @@
 *.pdb
 *.ilk
 
-# Vendored third-party build dependencies: local build prerequisites,
-# not part of this source repo (pinned versions are listed in the mod
-# README). Exception: .deps/stubs/ is first-party (not fetchable from
-# upstream) and is force-tracked with `git add -f`.
+# Vendored third-party build dependencies: not part of this source repo;
+# fetch-deps.cmd restores them (pinned upstream archives). Exceptions,
+# force-tracked: .deps/stubs/ (first-party, unfetchable) and
+# .deps/ImGuiColorTextEdit-1.2.0/ (MIT; no upstream tag or commit
+# matches the verified copy).
 .deps/
 
 # Retired 1.2 proxy artifacts (kept on disk, not tracked)

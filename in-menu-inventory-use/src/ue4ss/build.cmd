@@ -3,8 +3,9 @@ rem Builds the UE4SS C++ mod against the installed UE4SS v4.0.0 headers and
 rem generates an import lib from the shipped UE4SS.dll exports.
 setlocal
 cd /d "%~dp0"
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
-set "GAMEBIN=C:\Games\steam\steamapps\common\GunsOfEschaton\DG\Binaries\Win64"
+if not defined VCVARS set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined GAMEBIN set "GAMEBIN=C:\Games\steam\steamapps\common\GunsOfEschaton\DG\Binaries\Win64"
+call "%VCVARS%" >nul || exit /b 1
 set "RE=%~dp0..\..\.deps\RE-UE4SS"
 set "IMGUI=%~dp0..\..\.deps\imgui-1.92.1"
 set "TEXTEDIT=%~dp0..\..\.deps\ImGuiColorTextEdit-1.2.0"

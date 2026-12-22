@@ -19,15 +19,17 @@ build lock) is unchanged from 1.2.
   build at attach time and stays inactive on any other build.
 - UE4SS v4.0.0 or newer installed for the game (the `ue4ss/` tree beside
   `GunsOfEschaton-Win64-Shipping.exe`).
-- To build from source: Visual Studio 2022 BuildTools (x64). Build
-  dependencies are pinned under `.deps/` (RE-UE4SS v4.0.0 headers, imgui
-  1.92.1, ImGuiColorTextEdit 1.2.0, fmt 11.2.0, plus a layout-neutral
-  `GUI/Tab` stub for the unfetchable LiveView submodule). The vendored
-  third-party components are not tracked in the source repository:
-  restore them at those pinned versions from their upstream projects
-  before building. The `GUI/Tab` stub IS tracked (`.deps/stubs/`); the
-  import lib and export dumps are regenerated from the installed game's
-  `UE4SS.dll` on every build.
+- To build from source: Visual Studio 2022 BuildTools (x64), then run
+  `fetch-deps.cmd` (mod folder root) once to populate `.deps/` with the
+  pinned third-party archives (RE-UE4SS v4.0.0, imgui 1.92.1, fmt 11.2.0);
+  those are not tracked in the source repository. Two pieces ARE tracked:
+  the layout-neutral `GUI/Tab` stub (`.deps/stubs/`) and the vendored
+  ImGuiColorTextEdit header that the SDK includes (MIT; `.deps/` folder
+  of the same name — upstream has no tag, and no upstream commit matches
+  the copy this mod was verified against). `build.cmd` reads the game
+  install path from `%GAMEBIN%` (default: this machine's path,
+  overridable via the environment) and regenerates the import lib and
+  export dumps from the installed game's `UE4SS.dll` on every build.
 
 ## Install
 
@@ -75,6 +77,8 @@ the count after the local action.
 - `in-menu-inventory-use-2.0.zip` — Vortex import archive
   (`ue4ss/Mods/InMenuInventoryUse/dlls/main.dll`).
 - `src/ue4ss/` — mod source and `build.cmd`.
+- `fetch-deps.cmd` — downloads the pinned `.deps/` archives (see
+  Requirements); existing folders are skipped, so it is safe to re-run.
 - `.deps/` — pinned build dependencies and stubs.
 - `legacy/` — retired 1.2 proxy: `version.dll`, its Vortex zip, the original
   C++ source, build script, offline test and export definition.
