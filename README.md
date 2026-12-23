@@ -1,7 +1,10 @@
 # guns-of-eschaton-mods
 
-Mods for **Guns of Eschaton** (UE5, Steam build 27573955). One directory
-per mod; each mod's own README documents its build and install steps.
+Mods for **Guns of Eschaton** (UE5, Steam build 27573955). Mods are intended
+to be loaded with Vortex using the [Guns of Eschaton Vortex
+extension](https://github.com/notmike101/vortex-mod-manager-guns-of-eschaton).
+One directory per mod; each mod's own README documents its build and install
+steps.
 
 | Mod | Description |
 | --- | --- |

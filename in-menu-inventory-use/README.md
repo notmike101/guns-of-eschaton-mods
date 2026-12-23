@@ -34,7 +34,9 @@ build lock) is unchanged from 1.2.
 ## Install
 
 Prebuilt: import `in-menu-inventory-use-2.0.zip` in Vortex (needs the
-"Game: Guns of Eschaton" extension; its UE4SS mod type deploys the archive
+[Guns of Eschaton Vortex
+extension](https://github.com/notmike101/vortex-mod-manager-guns-of-eschaton);
+its UE4SS mod type deploys the archive
 under `DG/Binaries/Win64`), or copy the `ue4ss/Mods/InMenuInventoryUse`
 folder into the game's `DG/Binaries/Win64/ue4ss/Mods/` by hand. Make sure
 `ue4ss/Mods/mods.txt` carries `InMenuInventoryUse : 1`.
