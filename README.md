@@ -21,4 +21,6 @@ steps.
   `GUI/Tab` build stub (unfetchable upstream) and the vendored
   ImGuiColorTextEdit header (MIT — no upstream tag or commit matches
   the verified copy).
+- Shared dev/test tooling lives in the top-level `tools/` folder; mod
+  files still never go at the repo root.
 - `free-spectator-camera/` is a placeholder for the next mod.
