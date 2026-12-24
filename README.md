@@ -9,6 +9,7 @@ steps.
 | Mod | Description |
 | --- | --- |
 | [`in-menu-inventory-use`](in-menu-inventory-use/README.md) | Use a belt item with a double-click from the inventory menu. UE4SS C++ mod, no proxy DLL. |
+| [`freetext-messages`](freetext-messages/README.md) | Post ground messages with free-text input instead of only the predefined texts (WIP). UE4SS C++ mod, no proxy DLL. |
 
 ## Repo conventions
 
