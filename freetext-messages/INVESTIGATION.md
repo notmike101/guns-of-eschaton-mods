@@ -252,3 +252,110 @@ Hypotheses: `hyp_1` (int-array encoding, decoder validates — supported), `hyp_
 Findings `fnd_1`…`fnd_6` = Q4, Q2, Q5, Q6, Q1, Q3 respectively. Brief + plan + handoff in the session ledger.
 
 **Search boundaries for absence claims:** DG.po full-file greps (`SUI_` → 0; `Multiplayer`, `msgctxt …Message…`, `ST_MSG`, `MSG_Conjunctions/Categories`); CXXHeaderDump full-content greps (`DG_MPMS`, `PostMessageWidget|General_Widget`, `EditableText`, `PostMessage`, `EncodeMessage|DecodeMessage…`, delegate names, `MenuTabType`); manifest greps (`MPMS`, `Widgets/UI/MPMS`, `PostMessage`, `Multiplayer`, `Blueprints/Miscellaneous/MPMS`); exe strings (UTF-16 101k lines + ASCII 3.1M lines from `strings`); `Saved\SaveGames` all-file binary marker scan; `UE4SS.log` full-file grep. Paks/IoStore contents beyond the manifest: not readable (no Oodle decoder — fps-fix §1).
+
+---
+
+## 7. Runtime environment notes (2026-12-24, in-world verification pass)
+
+- **DPI 150% coordinate spaces.** Physical display 3840x2160, logical (S-space) 2560x1440. `GetWindowRect` / `SetCursorPos` / `GetCursorPos` / `Screen.PrimaryScreen.Bounds` from PowerShell are **S-space (logical)**; the computer-tool screenshot, `win.bounds`, and its click coordinates are **physical**. Game window: S-origin (590,282), physical origin (894,423) ≈ S*1.5. A point seen at screenshot-local (x,y) (the screenshot is ~physical window-local, 2043x1197) must be clicked via `click.ps1` (SetCursorPos+mouse_event) at S-space **(590 + x/1.5, 282 + y/1.5)**; the computer-tool `win.click` takes physical screen coords, NOT screenshot-local. Getting this wrong sends clicks to the desktop outside the window (silent no-op).
+- **SendKeys focus fragility.** A stray Windows Terminal window can take foreground between a focus-check and `SendKeys`, so `send-console-cmd.ps1` (backtick console + typed command) can deliver to the terminal instead of the game (observed 2026-12-24: console never opened; `DG.Setting.MPMS.Enabled 1` never reached the game). The mod's own **F11** `ProcessConsoleExec` path (`run_console_experiment`) is focus-independent and is the reliable enable route.
+- Injected keyboard (SendInput scan codes) DOES reach the game and the mod keybinds in-world (F8/F9/F6/F11 all logged); injected mouse via `mouse_event` works only with correct S-space coords.
+
+---
+
+## 8. Runtime findings — the verification pass that shipped the mod (2026-12-24)
+
+The static design (§3) was implemented and verified in-world the same day.
+This section records the findings that changed the design or blocked a naive
+approach, in the order they were hit. All items below were observed live in
+the running game (pid-attached UE4SS session), not inferred from files.
+
+### 8a. DecodeMessage's validation gate — and its misleading error print
+
+`UDG_StaticFunc_MPMS::DecodeMessage` range-checks every WordID before
+rendering. Two traps:
+
+- **The "Valid WordIDs count (1) != required (1)." print is misleading.**
+  The check compares the count of *valid* WordIDs against the template's
+  `SlotCount`, but the error string prints `WordIDs.Num()` vs required — so
+  a message with the right array length can still print "count (1) !=
+  required (1)" while the real failure is a single invalid entry (or the
+  reverse). Do not debug from the printed numbers alone; dump the WordIDs
+  array itself.
+- **The initial synthetic-ID scheme failed this gate.** The design proposed
+  unique negative IDs (e.g. `-1000000 - n`); DecodeMessage rejects any ID
+  below -1 as "old format" (boundary probe: -1 accepted, -2 and -1000001
+  rejected, 0..422 accepted). The synthetic word must carry a valid
+  nonnegative ID.
+
+### 8b. WordIDs are POSITION indices, not ID-field values
+
+The decoder resolves each WordID as a **position index into `Words[]`**
+(entry stride 0x20), not as a match against the entry's `ID` field. Real
+dictionary IDs happen to be sequential (`Words[i].ID == i` for 0..420),
+which masked the distinction until the boundary probe showed index-based
+acceptance. Consequence: a synthetic entry must be findable *by its slot*.
+
+### 8c. The synthetic-ID solution (shipped)
+
+`inject_word` sets `entry.ID = num` — the append index, i.e. exactly the
+position the decoder uses — and clones `CategoryTag` from `Words[0]`. The
+word is then encoded through the game's own carrier: template **id=9,
+`"{0}"`** (`MSG_Templates_Empty`, SlotCount 1), `bHasSecondTemplate=false`,
+conjunction/TemplateB/Word2 omitted (-1). Encode output is posted **as-is**
+(4 ints): padding the array to a phantom second word trips the
+"count != required" gate (§8a). The game's own decoder then resolves the
+slot and renders the text verbatim.
+
+### 8d. The mouse/keyboard wall → engine-level CLI pivot
+
+Driving the game's UI with OS-synthesized input proved not reliably
+automatable: synthetic MOUSE input (SetCursorPos+mouse_event / SendInput)
+never reliably moved the menus — the cause was never pinned down
+(screen-coordinate mapping vs the exe's own input handling), so treat it
+as an automation failure, not a proven exe behavior — while injected
+keyboard scan codes DID reach the mod's own keybinds (see §7). Any plan
+needing synthetic input to navigate the UI was therefore unreliable.
+That is what motivated the pivot to an engine-level CLI, which needs no
+synthetic input at all.
+This forced the pivot to a **named-pipe CLI that drives
+the game through its own UFUNCTIONs** (`tools/CLI.md`, `ftm-cli`): post,
+fetch, widget probes — all engine-level, no OS input.
+
+### 8e. The MY MESSAGES UI wall
+
+The list panel could not be opened from the mod, by any route tried:
+
+- The MPMS widgets are **not pre-spawned** at runtime (`mpopen` scan:
+  "panel not spawned"; `my_messages` returns `refreshed=0`).
+- The open handler is a **Blueprint / input-action binding** (`IA_Multiplayer`
+  → menu tab); no dump-visible UFunction to invoke directly.
+- **`GetHUD` is absent from reflection** in this build — the HUD path to the
+  widget tree does not exist.
+- `StaticFindObjectByPath` resolves the CommonUI **layout** asset
+  (`WBP_CommonUILayout_C` under the GameInstance) but not the unspawned
+  panel instance — layout ≠ live widget.
+- `DG_TestsFunctionLibrary::SimulateInputKey` is a **confirmed shipping
+  stub**: invoking it returns rc=true with zero observable effect (no key
+  event reaches the game; verified twice via the CLI `key`/`key2` commands).
+
+Therefore visual verification of a posted message is human-only (pause →
+Multiplayer → MY MESSAGES) or via the F9 self-test; the CLI can prove the
+post/decode path but cannot screenshot the panel.
+
+### 8f. Acceptance (shipped state)
+
+- F9 self-test: inject → encode → decode round-trip passes; decoded text
+  matches the injected text verbatim.
+- **User-confirmed in-game (2026-12-24):** the free text "Hello, world!"
+  posted through the mod rendered **verbatim** in MY MESSAGES (×3 rows from
+  repeated posts), screenshot on file; post-path log lines
+  (`[post] === post end: tierB=fail tierA=ok ===`) recorded the same run.
+- Tier B (`DG.Debug.MPMS.PostMessage` via console exec) returns rc=false in
+  shipping; **Tier A (`TryToPostMessage`) is the working path**, with B
+  attempted first as a fallback trigger.
+
+The shipped mod is `src/ue4ss/FreeTextMessages.cpp` (build-gated to Steam
+build 27573955, 2026-12-24 exe: TimeDateStamp 0xc29d626e, SizeOfImage
+0xd4e9000). User-facing documentation: `README.md`. Dev/test tooling:
+`tools/CLI.md`.
