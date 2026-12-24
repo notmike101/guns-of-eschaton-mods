@@ -111,6 +111,7 @@ namespace RC { namespace Unreal {
 
 class UObject;
 class UFunction;
+class UClass;
 class FOutputDevice;
 
 // Engine-layout placeholders. The member ORDER below is a hypothesis; the
@@ -180,9 +181,44 @@ namespace UObjectGlobals
     void FindAllOf(const wchar_t* class_name, std::vector<UObject*>& out);
 }
 
+// FUObjectHashTables::StaticFindObjectByPath - exported from UE4SS.dll (see
+// src/ue4ss/names.txt). Undecorates to: static UObject* StaticFindObjectByPath
+// (UClass*, const wchar_t*, bool, bool). Unlike UObjectGlobals::FindAllOf /
+// FindFirstOf (match by short class name and never return class default
+// objects), this resolves ANY object by its full object path, so it can reach
+// BlueprintFunctionLibrary CDOs.
+class FUObjectHashTables
+{
+public:
+    static UObject* StaticFindObjectByPath(UClass* scope, const wchar_t* path, bool a3, bool a4);
+};
+
 namespace Hook
 {
-    void RegisterProcessEventPostCallback(std::function<void(UObject*, UFunction*, void*)> callback);
+    template <typename T>
+    class TCallbackIterationData; // opaque; only ever used as a reference parameter (UE4SS declares it `class` → mangles AEAV)
+
+    using GlobalCallbackId = uint64_t;
+
+    // Passed BY VALUE to UE4SS — layout must match UEPseudo's FCallbackOptions
+    // exactly. Field names/order/types confirmed via C++20 designated
+    // initializers in working UE4SS C++ mods (DinoBladeMod, LuaMod,
+    // EventViewerMod): bOnce, bReadonly, OwnerModName, HookName. On Windows
+    // RC::StringType == std::wstring (CharType == wchar_t).
+    struct FCallbackOptions
+    {
+        bool bOnce;
+        bool bReadonly;
+        std::wstring OwnerModName;
+        std::wstring HookName;
+    };
+
+    // Modern 2-arg overload (returns a hook handle). The legacy 1-arg overload
+    // does NOT invoke the callback — verified live 2026-12-24: the pump never
+    // fired through it while the game was fully loaded and ticking.
+    GlobalCallbackId RegisterProcessEventPostCallback(
+        std::function<void(TCallbackIterationData<void>&, UObject*, UFunction*, void*)> callback,
+        FCallbackOptions options);
 }
 
 }} // namespace RC::Unreal
@@ -276,14 +312,16 @@ static_assert(sizeof(DecodeParms) == 0x40);
 static_assert(offsetof(DecodeParms, Decoded) == 0x10);
 static_assert(offsetof(DecodeParms, OutError) == 0x30);
 
-struct ConstructTextParmsRet // ...ConstructReadableTextFromDecodedMessage with an FText return
+struct ConstructTextParmsRet // ...ConstructReadableTextFromDecodedMessage(const EncodedMessage&, bool, bool) -> FText
 {
-    Unreal::FText ReturnValue;       // @0x00
-    EncodedMessage Decoded;   // @0x10
-    bool bIsDecoded;          // @0x30
-    bool bIsOutMessage;       // @0x31
+    EncodedMessage Decoded;    // @0x00  param 1
+    bool bIsDecoded;           // @0x20  param 2
+    bool bIsOutMessage;        // @0x21  param 3
+    char ParamPad[6];          // @0x22  alignment padding up to the return value
+    Unreal::FText ReturnValue; // @0x28  the function's real ReturnValueOffset
 };
 static_assert(sizeof(ConstructTextParmsRet) == 0x38);
+static_assert(offsetof(ConstructTextParmsRet, ReturnValue) == 0x28);
 
 // Dictionary member offsets (UDG_MPMS_Dictionary), verified against the dump.
 constexpr size_t OFF_DICT_VALIDATION_ERRORS = 0x30;
@@ -294,6 +332,7 @@ constexpr size_t OFF_DICT_CONJUNCTIONS = 0x70;
 
 // UDG_MPMessageSubsystem members.
 constexpr size_t OFF_SUB_SETTINGS = 0x108;
+constexpr size_t OFF_SUB_MESSAGE_ACTORS = 0x88; // TMap<FDG_MPMS_MessageId, ADG_MPMS_MessageActor*> MessageActors (DG.hpp:12197; route-b memory proof)
 // UDG_MPMS_Settings members.
 constexpr size_t OFF_SET_PROVIDER_CLASS = 0x58;
 constexpr size_t OFF_SET_MESSAGE_ACTOR_CLASS = 0x60;
@@ -308,14 +347,23 @@ DWORD g_last_exception_code = 0;
 
 __declspec(noinline) bool seh_process_event(Unreal::UObject* obj, Unreal::UFunction* fn, void* parms)
 {
+    // Log immediately before/after EVERY ProcessEvent so the next crash pinpoints the exact
+    // call. ParmsSize/RetOff fingerprint the function. POD-only args here: C2712-safe.
+    logf("[pe] >> ProcessEvent obj=%p fn=%p ParmsSize=0x%04x RetOff=0x%04x NumParms=%u",
+         obj, fn,
+         fn ? static_cast<unsigned>(fn->GetParmsSize()) : 0u,
+         fn ? static_cast<unsigned>(fn->GetReturnValueOffset()) : 0u,
+         fn ? static_cast<unsigned>(fn->GetNumParms()) : 0u);
     __try
     {
         obj->ProcessEvent(fn, parms);
+        logf("[pe] << ProcessEvent OK obj=%p fn=%p", obj, fn);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         g_last_exception_code = GetExceptionCode();
+        logf("[pe] !! ProcessEvent EXC obj=%p fn=%p code=0x%08x", obj, fn, g_last_exception_code);
         return false;
     }
 }
@@ -334,17 +382,30 @@ __declspec(noinline) bool seh_process_console_exec(Unreal::UObject* obj, const w
     }
 }
 
-__declspec(noinline) Unreal::FText seh_conv_string_to_text(const Unreal::FString& s)
+// Conv_StringToText: resolve a UKismetTextLibrary context (CDO, else UClass) in resolve_all and
+// call Conv_StringToText via ProcessEvent (seh_process_event supplies the SEH guard + [pe]
+// logging + ParmsSize/RetOff). The runtime object name STRIPS the U-prefix ("KismetTextLibrary").
+// The UE4SS bridge fallback was REMOVED (director 2026-12-24): UE4SS's
+// UKismetTextLibrary::Conv_StringToText bridge hard-crashes the process and SEH cannot catch it
+// (silent WER AppCrash, no UECC). If the context is unresolved, fail cleanly with an empty FText.
+// Parms: the FString param is copied by value at offset 0 (0x10); the FText return lands at the
+// UFunction's ReturnValueOffset.
+__declspec(noinline) Unreal::FText seh_conv_string_to_text(Unreal::UObject* cdo, Unreal::UFunction* fn, const Unreal::FString& s)
 {
-    __try
+    if (cdo && fn)
     {
-        return Unreal::UKismetTextLibrary::Conv_StringToText(s);
+        Unreal::FText result{};
+        const uint16_t ret_off = fn->GetReturnValueOffset();
+        uint8_t buf[64] = {};
+        std::memcpy(buf, &s, sizeof(s));
+        if (seh_process_event(cdo, fn, buf))
+        {
+            std::memcpy(&result, buf + ret_off, sizeof(result));
+        }
+        return result;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        g_last_exception_code = GetExceptionCode();
-        return Unreal::FText{};
-    }
+    log("[seh] conv_string_to_text: CDO/UFunction unresolved; UE4SS bridge removed (crash-prone); empty FText.");
+    return Unreal::FText{};
 }
 
 __declspec(noinline) Unreal::FString seh_conv_text_to_string(const Unreal::FText& t)
@@ -357,6 +418,26 @@ __declspec(noinline) Unreal::FString seh_conv_text_to_string(const Unreal::FText
     {
         g_last_exception_code = GetExceptionCode();
         return Unreal::FString{nullptr, 0, 0};
+    }
+}
+
+// SEH-guarded bulk qword read: returns false (and sets g_last_exception_code) if src
+// faults, so an unverified pointer/offset logs garbage instead of crashing the game.
+__declspec(noinline) bool seh_read_qwords(const void* src, int count, uint64_t* out)
+{
+    __try
+    {
+        const auto* p = reinterpret_cast<const uint64_t*>(src);
+        for (int i = 0; i < count; ++i)
+        {
+            out[i] = p[i];
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        g_last_exception_code = GetExceptionCode();
+        return false;
     }
 }
 
@@ -384,6 +465,12 @@ bool read_engine_fstring(const Unreal::FString& s, std::wstring& out)
         return false;
     }
     out.assign(s.Data, static_cast<size_t>(s.Num));
+    // Engine FStrings can report Num past the terminator (observed: the '{0}' template read back with a trailing NUL, breaking exact comparisons); cut at the first NUL.
+    const size_t nul = out.find(L'\0');
+    if (nul != std::wstring::npos)
+    {
+        out.resize(nul);
+    }
     return true;
 }
 
@@ -412,6 +499,7 @@ private:
         REQ_SELF_TEST = 2,
         REQ_POST = 3,
         REQ_POST_BOTH = 4,
+        REQ_CONSOLE_EXP = 5,
     };
 
     // Keybind thread -> game-thread pump.
@@ -439,6 +527,11 @@ private:
     Unreal::UObject* m_settings{};
     Unreal::UObject* m_dictionary{};
     Unreal::UObject* m_static_cdo{};
+    Unreal::UObject* m_text_lib_cdo{};  // UKismetTextLibrary CDO = context for Conv_StringToText
+    bool m_text_lib_cdo_tried{false}; // Engine CDO lookup attempted once (never resolves in this build; skip slow full-scan retries)
+    Unreal::UFunction* m_fn_conv_str{}; // Conv_StringToText UFunction (called via ProcessEvent)
+    uintptr_t m_exe_base{0};            // exe image base (game-array validation range check)
+    uint32_t m_exe_size{0};             // exe image size (game-array validation range check)
     Unreal::UFunction* m_fn_get_dict{};
     Unreal::UFunction* m_fn_is_word_valid{};
     Unreal::UFunction* m_fn_encode{};
@@ -447,7 +540,7 @@ private:
     Unreal::UFunction* m_fn_is_enabled{};
     Unreal::UFunction* m_fn_try_post{};
 
-    int32_t m_carrier_template_id{0}; // the "{0}" template entry
+    int32_t m_carrier_template_id{-1}; // the "{0}" template entry (-1 = unresolved)
     int32_t m_carrier_template_slots{0};
     uint32_t m_inject_counter{0};
     std::wstring m_message_actor_class_name;
@@ -460,6 +553,7 @@ private:
     void run_diagnostics();
     void run_self_test();
     void run_post(bool both_tiers);
+    void run_console_experiment();
 
     // Helpers (game thread).
     bool resolve_all();
@@ -468,7 +562,9 @@ private:
     bool inject_word(const std::wstring& text, int32_t& out_id);
     bool encode_carrier(int32_t word_id, std::vector<int32_t>& out_ints);
     void log_function_info(const char* name, Unreal::UFunction* fn);
+    bool validate_game_array(const char* what, void* data, int32_t num, int32_t max);
     int32_t count_message_actors();
+    void log_message_actors_tmap(const char* where); // route-b: dump subsystem MessageActors TMap after a post
     static std::wstring class_name_from_full_name(const std::wstring& full_name);
 
     // Key handling (keybind thread; no UObject access).
@@ -525,6 +621,8 @@ FreeTextMessages::FreeTextMessages() : CppUserModBase()
     }
     const uint32_t stamp = nt->FileHeader.TimeDateStamp;
     const uint32_t size_of_image = nt->OptionalHeader.SizeOfImage;
+    m_exe_base = reinterpret_cast<uintptr_t>(base);
+    m_exe_size = size_of_image;
     logf("[gate] PE TimeDateStamp=0x%08x SizeOfImage=0x%08x", stamp, size_of_image);
     if (stamp != 0x4c661af1u || size_of_image != 0xd4dc000u)
     {
@@ -575,7 +673,8 @@ void FreeTextMessages::on_unreal_init()
         // Composer + control keys.
         register_keydown_event(Input::Key::F8, [this]() { handle_key(Input::Key::F8); });
         register_keydown_event(Input::Key::F9, [this]() { handle_key(Input::Key::F9); });
-        register_keydown_event(Input::Key::F10, [this]() { handle_key(Input::Key::F10); });
+        register_keydown_event(Input::Key::F6, [this]() { handle_key(Input::Key::F6); });
+        register_keydown_event(Input::Key::F11, [this]() { handle_key(Input::Key::F11); });
         register_keydown_event(Input::Key::RETURN, [this]() { handle_key(Input::Key::RETURN); });
         register_keydown_event(Input::Key::BACKSPACE, [this]() { handle_key(Input::Key::BACKSPACE); });
         register_keydown_event(Input::Key::ESCAPE, [this]() { handle_key(Input::Key::ESCAPE); });
@@ -598,13 +697,15 @@ void FreeTextMessages::on_unreal_init()
         {
             register_keydown_event(k, [this, k]() { handle_key(k); });
         }
-        log("[init] keybinds registered: F8=composer, F9=self-test, F10=post(both tiers), "
+        log("[init] keybinds registered: F8=composer, F9=self-test, F6=post(both tiers), F11=console-exp, "
             "Enter=post, Backspace=delete, Esc=cancel, A-Z 0-9 space + punctuation (US layout).");
     }
     if (!m_pump_registered)
     {
         m_pump_registered = true;
-        Unreal::Hook::RegisterProcessEventPostCallback([this](Unreal::UObject*, Unreal::UFunction*, void*) { pump(); });
+        Unreal::Hook::RegisterProcessEventPostCallback(
+            [this](Unreal::Hook::TCallbackIterationData<void>&, Unreal::UObject*, Unreal::UFunction*, void*) { pump(); },
+            Unreal::Hook::FCallbackOptions{false, true, L"FreeTextMessages", L"GameThreadPump"});
         log("[init] game-thread pump registered (ProcessEvent post-callback).");
     }
     request(REQ_DIAGNOSTICS, "diagnostics");
@@ -626,24 +727,44 @@ void FreeTextMessages::pump()
     {
         return;
     }
-    const uint8_t req = m_request.exchange(REQ_NONE);
-    if (req == REQ_NONE)
+    // Engine work (ProcessEvent, FText conversion) must run on the game thread. This
+    // post-callback fires on EVERY thread that calls ProcessEvent; a worker-thread run
+    // crashed the game live (2026-12-24). Skip non-game-thread callbacks, leaving the
+    // request pending for a game-thread one. IsInGameThread() throws before the first
+    // UGameEngine::Tick ("GetGameThreadId called too early"); treat that as "not yet".
+    bool game_thread = false;
+    try
+    {
+        game_thread = Unreal::IsInGameThread();
+    }
+    catch (...)
+    {
+        game_thread = false;
+    }
+    if (!game_thread)
     {
         return;
     }
-    static bool logged_first = false;
-    if (!logged_first)
-    {
-        logged_first = true;
-        logf("[pump] first post-callback (IsInGameThread=%d)", Unreal::IsInGameThread() ? 1 : 0);
-    }
+    // The body is wrapped: an exception escaping this callback makes UE4SS remove the
+    // hook outright (observed live 2026-12-24: "Hook threw exception ... removing hook!").
     try
     {
+        const uint8_t req = m_request.exchange(REQ_NONE);
+        if (req == REQ_NONE)
+        {
+            return;
+        }
+        static bool logged_first = false;
+        if (!logged_first)
+        {
+            logged_first = true;
+            log("[pump] first post-callback fired (game-thread pump active)");
+        }
         process_request(req);
     }
     catch (...)
     {
-        log("[error] uncaught C++ exception in pump; feature request aborted (game unaffected).");
+        log("[error] uncaught C++ exception in pump; request aborted (game unaffected).");
     }
 }
 
@@ -668,6 +789,9 @@ void FreeTextMessages::process_request(uint8_t req)
     case REQ_POST_BOTH:
         run_post(true);
         break;
+    case REQ_CONSOLE_EXP:
+        run_console_experiment();
+        break;
     default:
         break;
     }
@@ -686,6 +810,46 @@ void FreeTextMessages::log_function_info(const char* name, Unreal::UFunction* fn
     logf("[diag] function %s: ParmsSize=0x%04x ReturnValueOffset=0x%04x NumParms=%u",
          name, static_cast<unsigned>(fn->GetParmsSize()), static_cast<unsigned>(fn->GetReturnValueOffset()),
          static_cast<unsigned>(fn->GetNumParms()));
+}
+
+bool FreeTextMessages::validate_game_array(const char* what, void* data, int32_t num, int32_t max)
+{
+    // Sanity-check a game TArray<{Data,Num,Max}> before any read/write through it. Returns
+    // false (and logs) on anything that smells like a stale/GC'd/corrupt pointer, so a bad
+    // array is never dereferenced. The exe-image range check catches the garbage reads seen
+    // live 2026-12-24 (a dangling dictionary's data pointer landed inside the exe image).
+    if (num < 0)
+    {
+        logf("[validate] %s: BAIL num<0 (%d)", what, num);
+        return false;
+    }
+    if (num > 0 && !data)
+    {
+        logf("[validate] %s: BAIL num>0 (%d) but data null", what, num);
+        return false;
+    }
+    if (num > max)
+    {
+        logf("[validate] %s: BAIL num(%d) > max(%d)", what, num, max);
+        return false;
+    }
+    if (num > 10000)
+    {
+        logf("[validate] %s: BAIL num(%d) > 10000 (implausible for a game array)", what, num);
+        return false;
+    }
+    if (num > 0 && data && m_exe_base)
+    {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(data);
+        if (p >= m_exe_base && p < m_exe_base + m_exe_size)
+        {
+            logf("[validate] %s: BAIL data %p inside exe image [%p,%p)", what, data,
+                 reinterpret_cast<void*>(m_exe_base), reinterpret_cast<void*>(m_exe_base + m_exe_size));
+            return false;
+        }
+    }
+    logf("[validate] %s: OK data=%p num=%d max=%d", what, data, num, max);
+    return true;
 }
 
 std::wstring FreeTextMessages::class_name_from_full_name(const std::wstring& full_name)
@@ -710,18 +874,109 @@ int32_t FreeTextMessages::count_message_actors()
     return static_cast<int32_t>(found.size());
 }
 
+// Route-b memory proof (director 2026-12-24): dump the subsystem's MessageActors TMap
+// (DG.hpp:12197, TMap<FDG_MPMS_MessageId, ADG_MPMS_MessageActor*> @ subsystem+0x88) so a
+// post can be proven from memory even if the visual surfaces fail. The TMap member order
+// is a HYPOTHESIS (UE default-allocator TMap: A{Slots@0x00,Num@0x08,NumElements@0x0C} or
+// B{Num@0x00,NumElements@0x04,Slots@0x08}); the raw 0x50 bytes are dumped as ground truth
+// and the slot array is only walked (under SEH) when a count interpretation passes sanity
+// checks, so a wrong offset logs garbage instead of faulting. 0x88+0x50=0xD8 stays below
+// OFF_SUB_SETTINGS (0x108), which resolve_all already dereferences, keeping the read inside
+// the subsystem object.
+void FreeTextMessages::log_message_actors_tmap(const char* where)
+{
+    if (!m_subsystem)
+    {
+        logf("[tmap] (%s) no subsystem; skip", where);
+        return;
+    }
+    auto* tmap = reinterpret_cast<uint8_t*>(m_subsystem) + OFF_SUB_MESSAGE_ACTORS;
+    uint64_t raw[10] = {0};
+    if (!seh_read_qwords(tmap, 10, raw))
+    {
+        logf("[tmap] (%s) raw read faulted (code 0x%08x); subsystem+%#zx invalid", where, g_last_exception_code,
+             OFF_SUB_MESSAGE_ACTORS);
+        return;
+    }
+    logf("[tmap] (%s) MessageActors TMap @ subsystem+%#zx raw:", where, OFF_SUB_MESSAGE_ACTORS);
+    for (int i = 0; i < 10; ++i)
+    {
+        logf("[tmap]   +%02zx: 0x%016llx", static_cast<size_t>(i) * 8, static_cast<unsigned long long>(raw[i]));
+    }
+    // little-endian: the qword at 0x08 holds Num (low 32) then NumElements (high 32).
+    const void* slots_a = reinterpret_cast<const void*>(raw[0]);
+    const int32_t num_a = static_cast<int32_t>(raw[1] & 0xFFFFFFFFu);
+    const int32_t elems_a = static_cast<int32_t>(raw[1] >> 32);
+    const int32_t num_b = static_cast<int32_t>(raw[0] & 0xFFFFFFFFu);
+    const int32_t elems_b = static_cast<int32_t>(raw[0] >> 32);
+    const void* slots_b = reinterpret_cast<const void*>(raw[1]);
+    const auto cnt_ok = [](int32_t num, int32_t elems) {
+        return num >= 0 && num <= 1000000 && elems >= 0 && elems <= num;
+    };
+    const bool a_ok = cnt_ok(num_a, elems_a);
+    const bool b_ok = cnt_ok(num_b, elems_b);
+    logf("[tmap] (%s) A{Slots=%p Num=%d Elems=%d ok=%d} | B{Num=%d Elems=%d Slots=%p ok=%d}", where, slots_a, num_a,
+         elems_a, a_ok ? 1 : 0, num_b, elems_b, slots_b, b_ok ? 1 : 0);
+    const void* slots = nullptr;
+    int32_t elems = 0;
+    const char* which = "";
+    if (a_ok)
+    {
+        which = "A";
+        slots = slots_a;
+        elems = elems_a;
+    }
+    else if (b_ok)
+    {
+        which = "B";
+        slots = slots_b;
+        elems = elems_b;
+    }
+    if (which[0] == '\0')
+    {
+        log("[tmap] no sane count interpretation; raw dump above is ground truth (offset hypothesis wrong).");
+        return;
+    }
+    logf("[tmap] (%s) MessageActors count (layout %s) = %d", where, which, elems);
+    if (elems <= 0)
+    {
+        return; // empty TMap: nothing to walk
+    }
+    const uintptr_t u = reinterpret_cast<uintptr_t>(slots);
+    if (u == 0 || (u >> 47) != 0)
+    {
+        logf("[tmap] (%s) elems=%d but Slots=%p not canonical; skipping slot walk", where, elems, slots);
+        return;
+    }
+    int n = elems < 4 ? elems : 4;
+    uint64_t sw[8] = {0};
+    int qw = n * 2;
+    if (qw > 8)
+    {
+        qw = 8;
+    }
+    if (seh_read_qwords(slots, qw, sw))
+    {
+        for (int i = 0; i < qw; ++i)
+        {
+            logf("[tmap]   slot[%d].q%d = 0x%016llx", i / 2, i % 2, static_cast<unsigned long long>(sw[i]));
+        }
+    }
+    else
+    {
+        logf("[tmap] (%s) slot-array read faulted (code 0x%08x); layout %s Slots offset likely wrong", where,
+             g_last_exception_code, which);
+    }
+}
+
 bool FreeTextMessages::resolve_all()
 {
-    if (m_subsystem && m_dictionary && m_fn_encode && m_fn_decode && m_fn_construct)
-    {
-        return true;
-    }
+    // No early return: the cached dictionary can be GC'd between uses, so the GetMessagesDictionary re-resolve below must run on EVERY call (the !m_* guards keep the rest cheap).
 
     if (!m_subsystem)
     {
         std::vector<Unreal::UObject*> found;
         Unreal::UObjectGlobals::FindAllOf(L"DG_MPMessageSubsystem", found);
-        logf("[diag] FindAllOf(DG_MPMessageSubsystem) -> %zu", found.size());
         for (Unreal::UObject* o : found)
         {
             if (o)
@@ -734,13 +989,17 @@ bool FreeTextMessages::resolve_all()
         if (!m_subsystem)
         {
             ++m_diag_attempts;
-            if (m_diag_attempts <= 3 || m_diag_attempts % 10 == 0)
+            if (m_diag_attempts <= 3 || m_diag_attempts % 20 == 0)
             {
                 logf("[diag] subsystem not found yet (attempt %d); will retry", m_diag_attempts);
             }
-            if (m_diag_attempts < 30)
+            if (m_diag_attempts < 600)
             {
-                request(REQ_DIAGNOSTICS, "diagnostics-retry");
+                // Silent re-queue (only when nothing newer is pending): the game is
+                // still initializing, so retry on later ProcessEvents until the
+                // GameInstance subsystem exists.
+                uint8_t expected = REQ_NONE;
+                m_request.compare_exchange_strong(expected, REQ_DIAGNOSTICS);
             }
             else
             {
@@ -765,14 +1024,23 @@ bool FreeTextMessages::resolve_all()
 
     if (!m_static_cdo)
     {
-        m_static_cdo = Unreal::UObjectGlobals::FindFirstOf(L"Default__DG_StaticFunc_MPMS");
+        // FindAllOf/FindFirstOf only return non-default INSTANCES matched by
+        // short class name, so a BlueprintFunctionLibrary (which has no
+        // instances) is never found - and its only object is the CDO.
+        // StaticFindObjectByPath resolves an object by its full path and DOES
+        // return CDOs. UDG_StaticFunc_MPMS is in package DG (the settings CDO
+        // log line confirms), so its CDO path is
+        // "/Script/DG.Default__DG_StaticFunc_MPMS". The (nullptr, path, false,
+        // true) arguments mirror RE-UE4SS Profilers.cpp:622.
+        m_static_cdo = Unreal::FUObjectHashTables::StaticFindObjectByPath(
+            nullptr, L"/Script/DG.Default__DG_StaticFunc_MPMS", false, true);
         if (m_static_cdo)
         {
             logf("[diag] StaticFunc CDO = %s", w2a(m_static_cdo->GetFullName(nullptr).c_str()).c_str());
         }
         else
         {
-            log("[error] Default__DG_StaticFunc_MPMS not found.");
+            log("[error] DG_StaticFunc_MPMS CDO not found (StaticFindObjectByPath returned null).");
         }
     }
 
@@ -835,6 +1103,101 @@ bool FreeTextMessages::resolve_all()
         }
     }
 
+    // UKismetTextLibrary context + Conv_StringToText UFunction. The runtime object name STRIPS the
+    // class U-prefix (working precedent: dump class UDG_StaticFunc_MPMS resolves as object
+    // "DG_StaticFunc_MPMS"), so search "KismetTextLibrary" (CDO:
+    // /Script/Engine.Default__KismetTextLibrary; UClass: /Script/Engine.KismetTextLibrary). The C++
+    // name "UKismetTextLibrary" failed live 2026-12-24 (both null). Prefer the CDO as the
+    // ProcessEvent context, fall back to the UClass; a static UFUNCTION's native exec ignores the
+    // context (Shipping has no validation), so either resolves the call. Parms: the const FString&
+    // is stored BY VALUE at offset 0 (the convention the working IsWordEntryValid step1 call uses);
+    // the FText return lands at ReturnValueOffset.
+    if (!m_text_lib_cdo_tried)
+    {
+        m_text_lib_cdo_tried = true;
+
+        auto resolve_path = [](const wchar_t* path) -> Unreal::UObject*
+        {
+            Unreal::UObject* o = Unreal::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true);
+            if (!o)
+            {
+                o = Unreal::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, false);
+            }
+            return o;
+        };
+
+        // The runtime object name STRIPS the class U-prefix (working precedent: the dump class
+        // UDG_StaticFunc_MPMS resolves as object "DG_StaticFunc_MPMS"). Search the STRIPPED
+        // name "KismetTextLibrary", not the C++ name "UKismetTextLibrary".
+        m_text_lib_cdo = resolve_path(L"/Script/Engine.Default__KismetTextLibrary");
+        logf("[diag] textlib CDO   /Script/Engine.Default__KismetTextLibrary -> %s",
+             m_text_lib_cdo ? w2a(m_text_lib_cdo->GetFullName(nullptr).c_str()).c_str() : "null");
+
+        Unreal::UObject* textlib_class = resolve_path(L"/Script/Engine.KismetTextLibrary");
+        logf("[diag] textlib class /Script/Engine.KismetTextLibrary          -> %s",
+             textlib_class ? w2a(textlib_class->GetFullName(nullptr).c_str()).c_str() : "null");
+
+        if (!textlib_class)
+        {
+            // Fallback: FindAllOf iterates the full object array (StaticFindObjectByPath is
+            // hash-based). Enumerate UClasses and match KismetTextLibrary by last component.
+            std::vector<Unreal::UObject*> all_classes;
+            Unreal::UObjectGlobals::FindAllOf(L"Class", all_classes);
+            logf("[diag] textlib FindAllOf(Class) count=%d", static_cast<int>(all_classes.size()));
+            const std::wstring want = L"KismetTextLibrary";
+            for (Unreal::UObject* c : all_classes)
+            {
+                if (!c)
+                {
+                    continue;
+                }
+                std::wstring full = c->GetFullName(nullptr);
+                const size_t dot = full.rfind(L'.');
+                std::wstring name = (dot == std::wstring::npos) ? full : full.substr(dot + 1);
+                while (!name.empty()
+                    && (name.back() == L'\'' || name.back() == L'"' || name.back() == L' '))
+                {
+                    name.pop_back();
+                }
+                if (name == want || name == L"UKismetTextLibrary")
+                {
+                    textlib_class = c;
+                    logf("[diag] textlib found UClass via Class scan: %s", w2a(full.c_str()).c_str());
+                    break;
+                }
+            }
+            if (!textlib_class)
+            {
+                log("[diag] textlib KismetTextLibrary not found in Class scan either.");
+            }
+        }
+
+        std::vector<Unreal::UObject*> tls;
+        Unreal::UObjectGlobals::FindAllOf(L"KismetTextLibrary", tls);
+        logf("[diag] textlib FindAllOf(KismetTextLibrary) count=%d", static_cast<int>(tls.size()));
+
+        // ProcessEvent context: CDO preferred, else the UClass (static functions ignore context).
+        Unreal::UObject* ctx = m_text_lib_cdo ? m_text_lib_cdo : textlib_class;
+        if (ctx)
+        {
+            m_text_lib_cdo = ctx; // seh_conv_string_to_text's context argument.
+            if (!m_fn_conv_str)
+            {
+                m_fn_conv_str = ctx->GetFunctionByName(L"Conv_StringToText");
+                if (!m_fn_conv_str)
+                {
+                    m_fn_conv_str = ctx->GetFunctionByNameInChain(L"Conv_StringToText");
+                }
+            }
+            logf("[diag] textlib context = %s", w2a(ctx->GetFullName(nullptr).c_str()).c_str());
+        }
+        log_function_info("UKismetTextLibrary::Conv_StringToText", m_fn_conv_str);
+        if (!m_text_lib_cdo || !m_fn_conv_str)
+        {
+            log("[warn] UKismetTextLibrary context/Conv UFunction unresolved; Conv falls back to the UE4SS bridge (crash-prone).");
+        }
+    }
+
     if (m_subsystem && !m_fn_try_post)
     {
         m_fn_try_post = m_subsystem->GetFunctionByName(L"TryToPostMessage");
@@ -845,7 +1208,10 @@ bool FreeTextMessages::resolve_all()
         log_function_info("TryToPostMessage", m_fn_try_post);
     }
 
-    if (!m_dictionary && m_fn_get_dict && m_static_cdo)
+    // Re-resolve on every call: a cached m_dictionary can be collected by GC between
+    // uses (live 2026-12-24: a ~60s-old pointer read back as garbage). GetMessagesDictionary
+    // is cheap, so refreshing here keeps the self-test/post on a live dictionary.
+    if (m_fn_get_dict && m_static_cdo)
     {
         // Call GetMessagesDictionary() -> UObject* return.
         uint8_t parms[0x10];
@@ -869,18 +1235,37 @@ bool FreeTextMessages::resolve_all()
         }
         if (!m_dictionary)
         {
-            m_dictionary = Unreal::UObjectGlobals::FindFirstOf(L"DA_MPMS_MessagesDictionary");
+            // Fallback: the dictionary is a UDG_MPMS_Dictionary data asset
+            // (DA_MPMS_MessagesDictionary). FindAllOf matches by CLASS name;
+            // skip the CDO and take the real asset instance.
+            std::vector<Unreal::UObject*> dicts;
+            Unreal::UObjectGlobals::FindAllOf(L"DG_MPMS_Dictionary", dicts);
+            logf("[diag] DG_MPMS_Dictionary objects: %d", static_cast<int>(dicts.size()));
+            for (Unreal::UObject* o : dicts)
+            {
+                if (!o)
+                {
+                    continue;
+                }
+                std::wstring full = o->GetFullName(nullptr);
+                logf("[diag]   dict candidate = %s", w2a(full.c_str()).c_str());
+                if (full.find(L"Default__") == std::wstring::npos)
+                {
+                    m_dictionary = o;
+                    break;
+                }
+            }
             if (m_dictionary)
             {
-                logf("[diag] dictionary (via asset name) = %s", w2a(m_dictionary->GetFullName(nullptr).c_str()).c_str());
+                logf("[diag] dictionary (via DG_MPMS_Dictionary asset) = %s",
+                     w2a(m_dictionary->GetFullName(nullptr).c_str()).c_str());
             }
             else
             {
-                log("[warn] DA_MPMS_MessagesDictionary asset not found either.");
+                log("[warn] DG_MPMS_Dictionary asset not found either.");
             }
         }
     }
-
     return m_subsystem && m_dictionary && m_fn_encode && m_fn_decode && m_fn_construct;
 }
 
@@ -987,9 +1372,9 @@ void FreeTextMessages::scan_templates()
         const bool ok = read_engine_fstring(s, value);
         if (ok && m_fstring_ok)
         {
-            logf("[diag] template[%d] id=%d slots=%d text='%s'", i, entries[i].ID, entries[i].SlotCount,
-                 w2a(value.c_str()).c_str());
-            if (m_carrier_template_id == 0 && value == L"{0}")
+            logf("[diag] template[%d] id=%d slots=%d len=%zu text='%s'", i, entries[i].ID, entries[i].SlotCount,
+                 value.size(), w2a(value.c_str()).c_str());
+            if (m_carrier_template_id == -1 && value == L"{0}")
             {
                 m_carrier_template_id = entries[i].ID;
                 m_carrier_template_slots = entries[i].SlotCount;
@@ -1005,7 +1390,7 @@ void FreeTextMessages::scan_templates()
             Unreal::FMemory::Free(s.Data);
         }
     }
-    if (m_carrier_template_id == 0)
+    if (m_carrier_template_id == -1)
     {
         log("[warn] no '{0}' template found; carrier encoding will fail until one is identified.");
     }
@@ -1013,15 +1398,12 @@ void FreeTextMessages::scan_templates()
 
 void FreeTextMessages::run_diagnostics()
 {
-    log("[diag] === diagnostics start ===");
-    logf("[diag] IsInGameThread=%d", Unreal::IsInGameThread() ? 1 : 0);
-    logf("[diag] on_ui_init fired: %s", m_ui_init_fired ? "yes" : "no");
-
     if (!resolve_all())
     {
-        log("[diag] resolve incomplete (see above); diagnostics will retry.");
-        return;
+        return; // resolve_all rate-limited-logs and silently re-queues for retry
     }
+    log("[diag] === diagnostics start ===");
+    logf("[diag] on_ui_init fired: %s", m_ui_init_fired ? "yes" : "no");
 
     // Settings-derived class names.
     if (m_settings)
@@ -1070,8 +1452,8 @@ void FreeTextMessages::run_diagnostics()
             const Unreal::FString s = seh_conv_text_to_string(text);
             std::wstring value;
             const bool ok = read_engine_fstring(s, value);
-            logf("[diag] FString probe: Words[0] id=%d text='%s' (read %s)", first->ID,
-                 ok ? w2a(value.c_str()).c_str() : "<unreadable>", ok ? "OK" : "FAILED");
+            logf("[diag] FString probe: Words[0] id=%d Num=%d text='%s' (read %s, len=%zu)", first->ID, s.Num,
+                 ok ? w2a(value.c_str()).c_str() : "<unreadable>", ok ? "OK" : "FAILED", value.size());
             if (ok && !value.empty())
             {
                 m_fstring_ok = true;
@@ -1094,7 +1476,27 @@ void FreeTextMessages::run_diagnostics()
     }
 
     // Widget CDO TextMaxLen.
-    Unreal::UObject* widget_cdo = Unreal::UObjectGlobals::FindFirstOf(L"Default__UDG_MPMS_PostMessageWidget");
+    Unreal::UObject* widget_cdo = nullptr;
+    {
+        // FindFirstOf/FindAllOf match by short CLASS name (not "Default__U...").
+        // The widget is a UUserWidget; its CDO holds the TextMaxLen default.
+        std::vector<Unreal::UObject*> widgets;
+        Unreal::UObjectGlobals::FindAllOf(L"DG_MPMS_PostMessageWidget", widgets);
+        logf("[diag] DG_MPMS_PostMessageWidget objects: %d", static_cast<int>(widgets.size()));
+        for (Unreal::UObject* o : widgets)
+        {
+            if (!o)
+            {
+                continue;
+            }
+            std::wstring full = o->GetFullName(nullptr);
+            if (full.find(L"Default__") != std::wstring::npos)
+            {
+                widget_cdo = o;
+                break;
+            }
+        }
+    }
     if (widget_cdo)
     {
         const int32_t max_len = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(widget_cdo) + OFF_WIDGET_TEXT_MAX_LEN);
@@ -1151,6 +1553,77 @@ void FreeTextMessages::run_diagnostics()
     log("[diag] === diagnostics end ===");
 }
 
+// Console-command experiment (director 2026-12-24): the in-game console is NOT reachable via
+// synthetic keys on this build (~ and / do not open it; / leaves a dimmed screen), so drive the
+// game's own DG.Debug.MPMS.* console commands through UObject::ProcessConsoleExec (SEH-guarded,
+// zeroed FOutputDevice stand-in as in Tier B). Console TEXT output is not capturable here, so
+// decode verification relies on IsEnabled + per-call rc/exception + any game-side logging.
+void FreeTextMessages::run_console_experiment()
+{
+    log("[exp] === console experiment start ===");
+    resolve_all();
+    if (!m_subsystem)
+    {
+        log("[exp] ABORT: no subsystem context (resolve failed).");
+        return;
+    }
+
+    auto run_cmd = [&](const wchar_t* cmd, const char* label) {
+        alignas(8) uint8_t ar_buf[0x40]; // zeroed FOutputDevice stand-in (Tier B pattern)
+        std::memset(ar_buf, 0, sizeof(ar_buf));
+        g_last_exception_code = 0;
+        logf("[exp] exec '%ls' (%s)", cmd, label);
+        const bool rc = seh_process_console_exec(m_subsystem, cmd, ar_buf, m_subsystem);
+        logf("[exp] '%ls' -> rc=%s%s", cmd, rc ? "true" : "false",
+             rc ? "" : (g_last_exception_code ? " (exception)" : " (false, no exception)"));
+        if (!rc && g_last_exception_code)
+        {
+            logf("[exp]   exception code 0x%08x", g_last_exception_code);
+        }
+        return rc;
+    };
+
+    // Step 1: enable MPMS (gates the DG.Debug.MPMS.* commands).
+    run_cmd(L"DG.Setting.MPMS.Enabled 1", "enable MPMS");
+
+    // Step 2: re-run diagnostics to report IsEnabled after enabling.
+    run_diagnostics();
+
+    // Real dictionary word id for the negative control (Words[0].ID, WordEntry.ID @0).
+    int32_t real_word_id = -1;
+    if (m_dictionary)
+    {
+        auto* words_raw = reinterpret_cast<uint8_t*>(m_dictionary) + OFF_DICT_WORDS;
+        void* data = *reinterpret_cast<void**>(words_raw);
+        int32_t num = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 8);
+        if (data && num > 0)
+        {
+            real_word_id = *reinterpret_cast<int32_t*>(data);
+            logf("[exp] real word id (Words[0].ID) = %d (num=%d)", static_cast<int>(real_word_id), static_cast<int>(num));
+        }
+    }
+
+    log_message_actors_tmap("exp:before");
+
+    // Step 3: negative control — PostMessage a REAL word id, then GetPlayerMessages.
+    if (real_word_id >= 0)
+    {
+        wchar_t cmd[160];
+        swprintf(cmd, 160, L"DG.Debug.MPMS.PostMessage 9 -1 -1 %d -1", static_cast<int>(real_word_id));
+        run_cmd(cmd, "post real word");
+    }
+    run_cmd(L"DG.Debug.MPMS.GetPlayerMessages", "get player messages (real)");
+
+    // Step 4: synthetic — PostMessage the injected synthetic id, then GetPlayerMessages.
+    // (The synthetic word is injected by the F9 self-test; run F9 first if not yet injected.)
+    run_cmd(L"DG.Debug.MPMS.PostMessage 9 -1 -1 -1000001 -1", "post synthetic word");
+    run_cmd(L"DG.Debug.MPMS.GetPlayerMessages", "get player messages (synthetic)");
+
+    log_message_actors_tmap("exp:after");
+
+    log("[exp] === console experiment end ===");
+}
+
 // ----------------------------------------------------------------------------
 // Self-test: synthetic word -> EncodeMessage -> DecodeMessage -> readable text
 // ----------------------------------------------------------------------------
@@ -1170,9 +1643,9 @@ bool FreeTextMessages::inject_word(const std::wstring& text, int32_t& out_id)
     void* data = *reinterpret_cast<void**>(words_raw);
     int32_t num = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 8);
     int32_t max = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 12);
-    if (!data && num != 0)
+    if (!validate_game_array("inject_word:Words", data, num, max))
     {
-        log("[error] inject_word: Words data null but num>0 (layout suspect).");
+        log("[error] inject_word: Words array failed validation; refusing to inject.");
         return false;
     }
 
@@ -1181,20 +1654,29 @@ bool FreeTextMessages::inject_word(const std::wstring& text, int32_t& out_id)
     Unreal::FString src{nullptr, 0, 0};
     if (len > 0)
     {
-        src.Data = reinterpret_cast<wchar_t*>(Unreal::FMemory::Malloc(static_cast<size_t>(len + 1) * 2, 16));
+        src.Data = reinterpret_cast<wchar_t*>(Unreal::FMemory::Malloc(static_cast<size_t>(len + 2) * 2, 16));
         if (!src.Data)
         {
             log("[error] inject_word: FMemory::Malloc failed.");
             return false;
         }
+        logf("[inject] FMemory::Malloc ok: ptr=%p (len=%d, buffer %d wchar)", src.Data, len, len + 2);
+        std::memset(src.Data, 0, static_cast<size_t>(len + 2) * 2);
         std::memcpy(src.Data, text.c_str(), static_cast<size_t>(len + 1) * 2);
-        src.Num = len;
-        src.Max = len;
+        // Engine FStrings count the terminator in Num (live-verified: 'Earth Dream' -> Num=12 for 11 chars).
+        // One extra zeroed wchar of slack: engine-side FString ops may touch Data[Num].
+        src.Num = len + 1;
+        src.Max = len + 2;
+        logf("[inject] src FString built: Data=%p Num=%d Max=%d", src.Data, src.Num, src.Max);
     }
-    const Unreal::FText text_value = seh_conv_string_to_text(src);
+    const Unreal::FText text_value = seh_conv_string_to_text(m_text_lib_cdo, m_fn_conv_str, src);
+    logf("[inject] Conv_StringToText returned: exc=0x%08x FText=0x%016llx_%016llx", g_last_exception_code,
+         static_cast<unsigned long long>(reinterpret_cast<const uint64_t*>(&text_value)[1]),
+         static_cast<unsigned long long>(reinterpret_cast<const uint64_t*>(&text_value)[0]));
     if (src.Data)
     {
         Unreal::FMemory::Free(src.Data);
+        log("[inject] src FString freed.");
     }
 
     // Append a WordEntry. Prefer in-place (Num < Max); otherwise realloc (session-only leak).
@@ -1251,7 +1733,7 @@ bool FreeTextMessages::encode_carrier(int32_t word_id, std::vector<int32_t>& out
              static_cast<unsigned>(m_fn_encode->GetParmsSize()), static_cast<UINT16>(sizeof(EncodeParms)));
         return false;
     }
-    if (m_carrier_template_id == 0)
+    if (m_carrier_template_id == -1)
     {
         log("[error] encode_carrier: no '{0}' carrier template resolved.");
         return false;
@@ -1261,9 +1743,10 @@ bool FreeTextMessages::encode_carrier(int32_t word_id, std::vector<int32_t>& out
     auto* templates_raw = reinterpret_cast<uint8_t*>(m_dictionary) + OFF_DICT_TEMPLATES;
     void* tdata = *reinterpret_cast<void**>(templates_raw);
     int32_t tnum = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(templates_raw) + 8);
-    if (!tdata || tnum <= 0)
+    int32_t tmax = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(templates_raw) + 12);
+    if (!validate_game_array("encode_carrier:Templates", tdata, tnum, tmax))
     {
-        log("[error] encode_carrier: Templates array unavailable.");
+        log("[error] encode_carrier: Templates array failed validation.");
         return false;
     }
     auto* templates = static_cast<TemplateEntry*>(tdata);
@@ -1286,9 +1769,10 @@ bool FreeTextMessages::encode_carrier(int32_t word_id, std::vector<int32_t>& out
     auto* words_raw = reinterpret_cast<uint8_t*>(m_dictionary) + OFF_DICT_WORDS;
     void* wdata = *reinterpret_cast<void**>(words_raw);
     int32_t wnum = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 8);
-    if (!wdata || wnum <= 0)
+    int32_t wmax = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 12);
+    if (!validate_game_array("encode_carrier:Words", wdata, wnum, wmax))
     {
-        log("[error] encode_carrier: Words array unavailable.");
+        log("[error] encode_carrier: Words array failed validation.");
         return false;
     }
     auto* words = static_cast<WordEntry*>(wdata);
@@ -1309,7 +1793,11 @@ bool FreeTextMessages::encode_carrier(int32_t word_id, std::vector<int32_t>& out
 
     EncodeParms parms{};
     std::memset(&parms, 0, sizeof(parms));
+    // Fill + log each param's offset/size as we go (director: pinpoint a bad EncodeMessage layout).
     std::memcpy(&parms.TemplateA, carrier, sizeof(TemplateEntry));
+    logf("[encode] param TemplateA @0x%04x size=0x%04x (id=%d slots=%d)",
+         static_cast<unsigned>(offsetof(EncodeParms, TemplateA)), static_cast<unsigned>(sizeof(TemplateEntry)),
+         carrier->ID, carrier->SlotCount);
     // SlotWordsA: a TArray<WordEntry> holding just our word. Point at a local copy
     // (the engine copies what it needs during the call; session-local is fine).
     WordEntry single_word{};
@@ -1317,9 +1805,16 @@ bool FreeTextMessages::encode_carrier(int32_t word_id, std::vector<int32_t>& out
     parms.SlotWordsA.Data = &single_word;
     parms.SlotWordsA.Num = 1;
     parms.SlotWordsA.Max = 1;
+    logf("[encode] param SlotWordsA @0x%04x size=0x%04x {Data=%p Num=1 Max=1}",
+         static_cast<unsigned>(offsetof(EncodeParms, SlotWordsA)), static_cast<unsigned>(sizeof(Unreal::FArrayI32)),
+         parms.SlotWordsA.Data);
     parms.bHasSecondTemplate = false;
+    logf("[encode] param bHasSecondTemplate @0x%04x = false",
+         static_cast<unsigned>(offsetof(EncodeParms, bHasSecondTemplate)));
     // Conjunction/TemplateB/SlotWordsB stay zeroed (single-template message).
-    // OutEncoded filled by the engine.
+    logf("[encode] Conjunction@0x%04x TemplateB@0x%04x SlotWordsB@0x%04x zeroed; OutEncoded@0x%04x engine-filled",
+         static_cast<unsigned>(offsetof(EncodeParms, Conjunction)), static_cast<unsigned>(offsetof(EncodeParms, TemplateB)),
+         static_cast<unsigned>(offsetof(EncodeParms, SlotWordsB)), static_cast<unsigned>(offsetof(EncodeParms, OutEncoded)));
 
     if (!seh_process_event(m_static_cdo, m_fn_encode, &parms))
     {
@@ -1359,38 +1854,40 @@ void FreeTextMessages::run_self_test()
     }
 
     // Step 1: IsWordEntryValid — a real entry should be valid, garbage should not.
-    // This validates reference-struct param marshaling end to end. The param offset
-    // is derived from the function's real ReturnValueOffset (a bool return sits first,
-    // WordEntry is 8-aligned), cross-checked against ParmsSize before any call.
+    // This validates reference-struct param marshaling end to end. UE parms layout:
+    // params start at offset 0; the return value sits at ReturnValueOffset (after all
+    // params). Here: the WordEntry param ends exactly where the bool return begins.
+    // NOTE: IsWordEntryValid is INFORMATIONAL only. Live 2026-12-24 it returned false for BOTH
+    // a real Words[0] and garbage, so it is NOT trusted as a safety net or gate anywhere; the
+    // encode/decode/construct round-trip (steps 2-5) is what actually proves the injected word.
     if (m_fn_is_word_valid)
     {
         const uint16_t ret_off = m_fn_is_word_valid->GetReturnValueOffset();
         const uint16_t parms_size = m_fn_is_word_valid->GetParmsSize();
-        uint16_t param_off = 0;
-        if (ret_off != 0xFFFF)
-        {
-            param_off = static_cast<uint16_t>((ret_off + 1 + 7) & ~7u);
-        }
-        const bool layout_matches = (static_cast<uint32_t>(param_off) + sizeof(WordEntry) == parms_size);
-        logf("[selftest] step1 IsWordEntryValid: ParmsSize=0x%04x RetOff=0x%04x -> param@0x%04x (expected total 0x%04x) %s",
-             static_cast<unsigned>(parms_size), static_cast<unsigned>(ret_off), static_cast<unsigned>(param_off),
-             static_cast<unsigned>(param_off + sizeof(WordEntry)), layout_matches ? "MATCH" : "MISMATCH");
+        constexpr uint16_t param_off = 0;
+        const bool layout_matches = (ret_off == sizeof(WordEntry)) && (parms_size == ret_off + 1);
+        logf("[selftest] step1 IsWordEntryValid: ParmsSize=0x%04x RetOff=0x%04x (expect param@0x0000 0x%04x + bool return = 0x%04x) %s",
+             static_cast<unsigned>(parms_size), static_cast<unsigned>(ret_off), static_cast<unsigned>(sizeof(WordEntry)),
+             static_cast<unsigned>(ret_off + 1), layout_matches ? "MATCH" : "MISMATCH");
         auto* words_raw = reinterpret_cast<uint8_t*>(m_dictionary) + OFF_DICT_WORDS;
         void* data = *reinterpret_cast<void**>(words_raw);
         int32_t num = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 8);
+        int32_t max = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 12);
+        logf("[selftest] step1 words array: data=%p num=%d max=%d (dictionary=%p)", data, num, max, m_dictionary);
         if (!layout_matches)
         {
             log("[selftest] step1: Parms layout unexpected; skipping (diagnostics log the real values).");
         }
-        else if (!data || num <= 0)
+        else if (!validate_game_array("step1:Words", data, num, max))
         {
-            log("[selftest] step1: Words array unavailable; skipping.");
+            log("[selftest] step1: Words array failed validation; skipping.");
         }
         else
         {
             auto run_valid = [&](const WordEntry& e, const char* label) {
-                std::vector<uint8_t> parms(parms_size, 0);
+                std::vector<uint8_t> parms(static_cast<size_t>(parms_size) + 8, 0);
                 std::memcpy(parms.data() + param_off, &e, sizeof(WordEntry));
+                logf("[selftest] step1 calling IsWordEntryValid(%s): parms=%p size=0x%04x", label, parms.data(), static_cast<unsigned>(parms_size));
                 if (!seh_process_event(m_static_cdo, m_fn_is_word_valid, parms.data()))
                 {
                     logf("[selftest] step1 IsWordEntryValid(%s): exception 0x%08x", label, g_last_exception_code);
@@ -1431,14 +1928,16 @@ void FreeTextMessages::run_self_test()
         log("[selftest] ABORT: DecodeMessage not resolved.");
         return;
     }
-    if (m_fn_decode->GetParmsSize() != sizeof(DecodeParms))
+    // ParmsSize includes the bool return slot after the params (0x40 params + 1).
+    if (m_fn_decode->GetParmsSize() != sizeof(DecodeParms) + 1)
     {
-        logf("[selftest] ABORT: DecodeMessage ParmsSize 0x%04x != expected 0x%04x.",
-             static_cast<unsigned>(m_fn_decode->GetParmsSize()), static_cast<UINT16>(sizeof(DecodeParms)));
+        logf("[selftest] ABORT: DecodeMessage ParmsSize 0x%04x != expected 0x%04x (params+return).",
+             static_cast<unsigned>(m_fn_decode->GetParmsSize()), static_cast<unsigned>(sizeof(DecodeParms) + 1));
         return;
     }
-    DecodeParms dparms{};
-    std::memset(&dparms, 0, sizeof(dparms));
+    // Over-allocate so the engine's return-value write at +0x40 lands inside the buffer.
+    std::vector<uint8_t> dparms_buf(sizeof(DecodeParms) + 8, 0);
+    DecodeParms& dparms = *reinterpret_cast<DecodeParms*>(dparms_buf.data());
     // Message: TArray<int32> over our ints (local copy; engine reads during the call).
     dparms.Message.Data = ints.data();
     dparms.Message.Num = static_cast<int32_t>(ints.size());
@@ -1452,6 +1951,15 @@ void FreeTextMessages::run_self_test()
     logf("[selftest] step4 decoded: TA=%d TB=%d Conj=%d WordIDs num=%d",
          dparms.Decoded.TemplateAID, dparms.Decoded.TemplateBID, dparms.Decoded.ConjunctionID,
          dec_arr->Num);
+    {
+        const auto* id_data = reinterpret_cast<const int32_t*>(dec_arr->Data);
+        bool id_found = false;
+        for (int32_t k = 0; id_data && k < dec_arr->Num; ++k)
+        {
+            id_found = id_found || (id_data[k] == word_id);
+        }
+        logf("[selftest] step4 injected id %d %s decoded WordIDs", word_id, id_found ? "found in" : "MISSING from");
+    }
     std::wstring err;
     if (read_engine_fstring(dparms.OutError, err))
     {
@@ -1483,6 +1991,8 @@ void FreeTextMessages::run_self_test()
         ConstructTextParmsRet cparms{};
         std::memset(&cparms, 0, sizeof(cparms));
         std::memcpy(&cparms.Decoded, &dparms.Decoded, sizeof(EncodedMessage));
+        cparms.bIsDecoded = true;   // the struct we pass is a successfully decoded message
+        cparms.bIsOutMessage = false;
         if (!seh_process_event(m_static_cdo, m_fn_construct, &cparms))
         {
             logf("[selftest] ABORT: Construct raised exception 0x%08x.", g_last_exception_code);
@@ -1530,7 +2040,7 @@ void FreeTextMessages::run_post(bool both_tiers)
         log("[post] ABORT: resolution incomplete.");
         return;
     }
-    if (m_carrier_template_id == 0)
+    if (m_carrier_template_id == -1)
     {
         scan_templates(); // retry template discovery
     }
@@ -1550,6 +2060,8 @@ void FreeTextMessages::run_post(bool both_tiers)
     // Actor count before (for spawn proof).
     m_actors_before = count_message_actors();
     logf("[post] message actors before: %d", m_actors_before);
+    log_message_actors_tmap("post:before");
+
 
     bool tier_b_ok = false;
     bool tier_a_ok = false;
@@ -1619,6 +2131,7 @@ void FreeTextMessages::run_post(bool both_tiers)
     const int32_t actors_after = count_message_actors();
     logf("[post] message actors after: %d (before: %d) -> %s", actors_after, m_actors_before,
          actors_after > m_actors_before ? "actor spawned" : "no new actor observed (async backend?)");
+    log_message_actors_tmap("post:after");
     logf("[post] === post end: tierB=%s tierA=%s ===", tier_b_ok ? "ok" : "fail", tier_a_ok ? "ok" : "fail");
 
     // Clear the composer buffer after a submit attempt.
@@ -1666,9 +2179,14 @@ void FreeTextMessages::handle_key(Input::Key key)
         request(REQ_SELF_TEST, "self-test");
         return;
     }
-    if (key == Input::Key::F10)
+    if (key == Input::Key::F6)
     {
         request(REQ_POST_BOTH, "post(both tiers)");
+        return;
+    }
+    if (key == Input::Key::F11)
+    {
+        request(REQ_CONSOLE_EXP, "console-exp");
         return;
     }
 

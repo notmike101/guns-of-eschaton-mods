@@ -8,6 +8,15 @@ post it.
 
 Status: work in progress — design and implementation in progress.
 
+## Controls
+
+- **F8** — toggle free-text composer capture.
+- **F9** — run the encode/decode self-test.
+- **F6** — post the composed message (both tiers). Moved off F10 to avoid
+  colliding with ConsoleEnablerMod, which binds F10 to the in-game console.
+- **F11** — run the MPMS console-command experiment (diagnostics + debug posts).
+- **Enter** (while capturing) — post; **Backspace** — delete; **Esc** — cancel.
+
 ## Requirements
 
 - Guns of Eschaton, Steam build 27573955 (UE5 Win64).
