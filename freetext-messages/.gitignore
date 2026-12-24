@@ -18,3 +18,7 @@ src/ue4ss/UE4SS.lib
 
 # Distributable zips
 *.zip
+
+# Scratch workspace (RE notes, save backups, reference sources) and build logs
+.scratch/
+src/ue4ss/build-log.txt

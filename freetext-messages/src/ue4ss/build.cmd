@@ -13,9 +13,15 @@ set "FMT=%~dp0..\..\.deps\fmt-11.2.0"
 set "MODDIR=%GAMEBIN%\ue4ss\Mods\FreeTextMessages\dlls"
 
 dumpbin /exports "%GAMEBIN%\ue4ss\UE4SS.dll" > exports.txt || exit /b 1
-findstr /C:"CppUserModBase" exports.txt > cppmod-exports.txt || exit /b 1
 if exist names.txt del names.txt
-for /f "tokens=4" %%a in (cppmod-exports.txt) do echo %%a >> names.txt
+rem Import every decorated (C++) export, not just CppUserModBase: the mod also
+rem links UE4SS bridge functions (ProcessEvent, FindAllOf, FMemory, ...).
+setlocal enabledelayedexpansion
+for /f "tokens=4" %%a in (exports.txt) do (
+  set "sym=%%a"
+  if "!sym:~0,1!"=="?" echo !sym!>>names.txt
+)
+endlocal
 findstr /B /C:"?" names.txt >nul || (echo NO DECORATED EXPORT NAMES FOUND & exit /b 1)
 (
   echo LIBRARY UE4SS
