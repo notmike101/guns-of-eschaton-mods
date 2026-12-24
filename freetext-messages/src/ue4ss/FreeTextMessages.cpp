@@ -1616,8 +1616,36 @@ void FreeTextMessages::run_console_experiment()
 
     // Step 4: synthetic — PostMessage the injected synthetic id, then GetPlayerMessages.
     // (The synthetic word is injected by the F9 self-test; run F9 first if not yet injected.)
-    run_cmd(L"DG.Debug.MPMS.PostMessage 9 -1 -1 -1000001 -1", "post synthetic word");
-    run_cmd(L"DG.Debug.MPMS.GetPlayerMessages", "get player messages (synthetic)");
+    // [f11fix] Derive the synthetic id from the dictionary at runtime instead of
+    // hardcoding it. inject_word appends the entry and sets its ID to the append
+    // index, so the most recent injected word is the LAST entry: Words[num-1].ID.
+    // (The old hardcoded -1000001 posted an invalid id that DecodeMessage rejects;
+    // hardcoding 421 would go stale if the word is injected more than once.)
+    int32_t synthetic_word_id = -1;
+    if (m_dictionary)
+    {
+        auto* words_raw = reinterpret_cast<uint8_t*>(m_dictionary) + OFF_DICT_WORDS;
+        void* sdata = *reinterpret_cast<void**>(words_raw);
+        int32_t snum = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 8);
+        if (sdata && snum > 0)
+        {
+            synthetic_word_id = *reinterpret_cast<int32_t*>(
+                reinterpret_cast<uint8_t*>(sdata) + static_cast<size_t>(snum - 1) * sizeof(WordEntry));
+            logf("[exp] synthetic word id (Words[%d].ID) = %d (num=%d)",
+                 static_cast<int>(snum - 1), static_cast<int>(synthetic_word_id), static_cast<int>(snum));
+        }
+    }
+    if (synthetic_word_id >= 0)
+    {
+        wchar_t cmd[160];
+        swprintf(cmd, 160, L"DG.Debug.MPMS.PostMessage 9 -1 -1 %d -1", static_cast<int>(synthetic_word_id));
+        run_cmd(cmd, "post synthetic word");
+        run_cmd(L"DG.Debug.MPMS.GetPlayerMessages", "get player messages (synthetic)");
+    }
+    else
+    {
+        log("[exp] no synthetic word in dictionary -- run F9 (self-test) first; skipping synthetic leg.");
+    }
 
     log_message_actors_tmap("exp:after");
 
@@ -2079,6 +2107,49 @@ void FreeTextMessages::run_self_test()
             if (dp.OutError.Data)
             {
                 Unreal::FMemory::Free(dp.OutError.Data);
+            }
+        }
+    }
+
+    // [isotest] director Q3: isolation test -- is the 5-int Word2 slot independently
+    // required by DecodeMessage, or does the valid-ID fix alone explain the round-trip
+    // PASS? The earlier PASS changed two things at once (4->5 ints AND -1000001->421),
+    // and the boundary probe above used a 5-int array {9,-1,-1,w,-1}, so neither factor
+    // is isolated yet. Hand-build a 4-int array [9,-1,-1,<word_id>] (valid nonnegative
+    // ID, NO Word2 slot) and decode it. Decode-only; nothing is posted.
+    {
+        if (!m_fn_decode)
+        {
+            log("[isotest] ABORT: DecodeMessage not resolved.");
+        }
+        else
+        {
+            int32_t shape4[4] = { 9, -1, -1, word_id };
+            std::vector<uint8_t> pbuf(sizeof(DecodeParms) + 8, 0);
+            DecodeParms& dp = *reinterpret_cast<DecodeParms*>(pbuf.data());
+            dp.Message.Data = shape4;
+            dp.Message.Num = 4;
+            dp.Message.Max = 4;
+            logf("[isotest] 4-int array [9,-1,-1,%d] (no Word2 slot)", static_cast<int>(word_id));
+            if (!seh_process_event(m_static_cdo, m_fn_decode, &dp))
+            {
+                logf("[isotest] 4-int: exception 0x%08x", g_last_exception_code);
+            }
+            else
+            {
+                const auto* dec = reinterpret_cast<const Unreal::FArrayI32*>(&dp.Decoded.WordIDs);
+                std::wstring err;
+                read_engine_fstring(dp.OutError, err);
+                logf("[isotest] 4-int RESULT: TA=%d TB=%d Conj=%d WordIDs num=%d err='%s'",
+                     dp.Decoded.TemplateAID, dp.Decoded.TemplateBID, dp.Decoded.ConjunctionID,
+                     dec->Num, w2a(err.c_str()).c_str());
+                const int32_t* idd = reinterpret_cast<const int32_t*>(dec->Data);
+                for (int32_t k = 0; idd && k < dec->Num && k < 8; ++k)
+                    logf("[isotest] 4-int WordIDs[%d]=%d", k, idd[k]);
+                if (dp.OutError.Data)
+                {
+                    Unreal::FMemory::Free(dp.OutError.Data);
+                }
             }
         }
     }
