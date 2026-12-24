@@ -317,7 +317,7 @@ as an automation failure, not a proven exe behavior — while injected
 keyboard scan codes DID reach the mod's own keybinds (see §7). Any plan
 needing synthetic input to navigate the UI was therefore unreliable.
 This forced the pivot to a **named-pipe CLI that drives
-the game through its own UFUNCTIONs** (`tools/CLI.md`, `ftm-cli`): post,
+the game through its own UFUNCTIONs** (repo-root `tools/CLI.md`, `ftm-cli`): post,
 fetch, widget probes — all engine-level, no OS input.
 
 ### 8e. The MY MESSAGES UI wall
@@ -356,4 +356,4 @@ post/decode path but cannot screenshot the panel.
 The shipped mod is `src/ue4ss/FreeTextMessages.cpp` (build-gated to Steam
 build 27573955, 2026-12-24 exe: TimeDateStamp 0xc29d626e, SizeOfImage
 0xd4e9000). User-facing documentation: `README.md`. Dev/test tooling:
-`tools/CLI.md`.
+repo-root `tools/CLI.md` (moved out of the mod folder; companion PR).

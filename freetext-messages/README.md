@@ -134,9 +134,11 @@ MESSAGES.
 
 ## Developer tooling
 
-`tools/CLI.md` documents `tools/ftm-cli.ps1` + the named pipe
-(`\\.\pipe\DGFreeTextCLI`) used to drive a running session at the engine
-level (post, fetch messages, widget probes). **LOCAL DEV/TEST TOOL ONLY** —
+The ftm-cli dev tooling now lives in the repo-root `tools/` folder
+(moved out of this mod folder; companion PR). `tools/CLI.md` documents
+`tools/ftm-cli.ps1` + the named pipe (`\\.\pipe\DGFreeTextCLI`) used to
+drive a running session at the engine level (post, fetch messages, widget
+probes). **LOCAL DEV/TEST TOOL ONLY** —
 OS-synthesized input was not a reliable way to drive the game (synthetic
 mouse UI automation never worked reliably, cause unpinned; the mod's
 keybinds do respond to injected scan codes), so this CLI operates the game
@@ -148,6 +150,7 @@ separate decision.
 - `src/ue4ss/` — mod source (`FreeTextMessages.cpp`) and `build.cmd`.
 - `fetch-deps.cmd` — downloads the pinned `.deps/` archives (see
   Requirements); existing folders are skipped, so it is safe to re-run.
-- `tools/` — local dev/test CLI (`CLI.md`, `ftm-cli.ps1`).
+- The ftm-cli dev/test CLI moved to the repo-root `tools/` folder (companion
+  PR); this mod folder ships no CLI files.
 - `INVESTIGATION.md` — the full investigation trail: how the MPMS pipeline
   was reverse-engineered and how each runtime wall was found and solved.
