@@ -129,8 +129,9 @@ MESSAGES.
 - **Tier-B console posting returns rc=false in shipping.** Tier A
   (`TryToPostMessage`) is the working path; the post routine tries B first
   and falls back to A automatically.
-- A local dev/test named-pipe CLI (`ftm-cli`) is compiled into the binary —
-  see **Developer tooling** below. It is not a user feature.
+- The named-pipe **server** is compiled into the binary (the ftm-cli client
+  + doc now live in the repo-root `tools/` folder — see **Developer
+  tooling** below). It is not a user feature.
 
 ## Developer tooling
 
