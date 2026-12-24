@@ -1681,7 +1681,13 @@ bool FreeTextMessages::inject_word(const std::wstring& text, int32_t& out_id)
 
     // Append a WordEntry. Prefer in-place (Num < Max); otherwise realloc (session-only leak).
     WordEntry entry{};
-    entry.ID = -1000001 - static_cast<int32_t>(m_inject_counter++);
+    // [wordfix] The synthetic word's ID must be its dictionary index (num), NOT a
+    // negative sentinel. DecodeMessage range-checks Word1 (accepts id >= -1; rejects
+    // -1000001 as "old format" -- confirmed via wordprobe boundary test). Real IDs
+    // are sequential (Words[i].ID == i for 0..420), so the append index is free and
+    // unique, and both index-based and ID-based lookup resolve back to this entry.
+    entry.ID = num;
+    ++m_inject_counter;
     std::memcpy(entry.EntryText, &text_value, sizeof(entry.EntryText));
     if (num > 0)
     {
@@ -1832,8 +1838,35 @@ bool FreeTextMessages::encode_carrier(int32_t word_id, std::vector<int32_t>& out
         log("[error] encode_carrier: absurd int count; aborting.");
         return false;
     }
+    // [wireprobe] logging-only (no post-path behavior change): dump the engine's raw
+    // out-array (Data/Num/Max/every element) so the 4-vs-5 int count is confirmed from
+    // the engine's own buffer, not just encode_carrier's copy. Changes nothing about
+    // what encode returns or posts.
+    logf("[wireprobe] encode RAW OutEncoded: Data=%p Num=%d Max=%d", out_arr->Data, out_arr->Num, out_arr->Max);
+    {
+        const int32_t* raw_elems = reinterpret_cast<const int32_t*>(out_arr->Data);
+        const int32_t shown = (out_arr->Num < 32) ? out_arr->Num : 32;
+        for (int32_t i = 0; i < shown; ++i)
+        {
+            logf("[wireprobe] encode RAW OutEncoded[%d]=%d", i, raw_elems[i]);
+        }
+    }
     out_ints.assign(static_cast<const int32_t*>(out_arr->Data),
                     static_cast<const int32_t*>(out_arr->Data) + out_arr->Num);
+    // [wirefix] canonical 5-int wire form: [TemplateA, TemplateB, Conjunction, Word1, Word2].
+    // EncodeMessage emits 4 ints for the single-word carrier (no Word2 slot), but
+    // DecodeMessage requires the Word2 slot at index 4 and rejects shorter arrays as
+    // "old format". Pad the MOD-owned copy with -1 placeholders up to 5. The engine's
+    // OutEncoded array stays intact; only this vector is extended (no engine realloc).
+    while (out_ints.size() < 5)
+    {
+        out_ints.push_back(-1);
+    }
+    logf("[wirefix] carrier padded to canonical form: num=%d [%d,%d,%d,%d,%d]",
+         static_cast<int>(out_ints.size()),
+         out_ints.size() > 0 ? out_ints[0] : 0, out_ints.size() > 1 ? out_ints[1] : 0,
+         out_ints.size() > 2 ? out_ints[2] : 0, out_ints.size() > 3 ? out_ints[3] : 0,
+         out_ints.size() > 4 ? out_ints[4] : 0);
     logf("[encode] carrier ints: num=%d first=[%d,%d,%d,%d]", static_cast<int>(out_ints.size()),
          out_ints.size() > 0 ? out_ints[0] : 0, out_ints.size() > 1 ? out_ints[1] : 0,
          out_ints.size() > 2 ? out_ints[2] : 0, out_ints.size() > 3 ? out_ints[3] : 0);
@@ -1904,6 +1937,74 @@ void FreeTextMessages::run_self_test()
         }
     }
 
+    // [wireprobe] EXPERIMENT (decode-only; posts nothing, touches no post path): does
+    // DecodeMessage accept the console's documented 5-int shape
+    // [TemplateA, TemplateB, Conjunction, Word1, Word2]? Live step 4 below feeds
+    // EncodeMessage's output and gets "Message is in old format" / WordIDs=0.
+    //   * If THIS 5-int array DECODES -> decode marshaling + 5-int format are valid and
+    //     the mod's 4-int EncodeMessage output is the problem (report accepted layout).
+    //   * If it ALSO fails "old format" -> the DecodeMessage marshaling is suspect (H1);
+    //     the RAW parms dump below shows exactly what buffer/Num/elements were handed in.
+    {
+        int32_t word1 = 0; // Word1 = the real Words[0].ID (console docs denote it 0).
+        {
+            auto* words_raw = reinterpret_cast<uint8_t*>(m_dictionary) + OFF_DICT_WORDS;
+            void* wdata = *reinterpret_cast<void**>(words_raw);
+            int32_t wnum = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 8);
+            int32_t wmax = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 12);
+            if (wdata && wnum > 0 && validate_game_array("wireprobe:Words", wdata, wnum, wmax))
+            {
+                word1 = static_cast<WordEntry*>(wdata)[0].ID;
+            }
+        }
+        int32_t shape5[5] = { 9, -1, -1, word1, -1 };
+        logf("[wireprobe] 5-int shape=[9,-1,-1,%d,-1] (Word1=real Words[0].ID)", word1);
+        if (!m_fn_decode)
+        {
+            log("[wireprobe] ABORT: DecodeMessage not resolved.");
+        }
+        else if (m_fn_decode->GetParmsSize() != sizeof(DecodeParms) + 1)
+        {
+            logf("[wireprobe] ABORT: DecodeMessage ParmsSize 0x%04x != expected 0x%04x.",
+                 static_cast<unsigned>(m_fn_decode->GetParmsSize()),
+                 static_cast<unsigned>(sizeof(DecodeParms) + 1));
+        }
+        else
+        {
+            std::vector<uint8_t> pbuf(sizeof(DecodeParms) + 8, 0);
+            DecodeParms& dp = *reinterpret_cast<DecodeParms*>(pbuf.data());
+            dp.Message.Data = shape5;
+            dp.Message.Num = 5;
+            dp.Message.Max = 5;
+            logf("[wireprobe] decode RAW parms: dp=%p Message.Data=%p Num=%d Max=%d",
+                 &dp, dp.Message.Data, dp.Message.Num, dp.Message.Max);
+            if (!seh_process_event(m_static_cdo, m_fn_decode, &dp))
+            {
+                logf("[wireprobe] DecodeMessage(5-int) exception 0x%08x.", g_last_exception_code);
+            }
+            else
+            {
+                const auto* dec = reinterpret_cast<const Unreal::FArrayI32*>(&dp.Decoded.WordIDs);
+                logf("[wireprobe] 5-int RESULT: TA=%d TB=%d Conj=%d WordIDs num=%d",
+                     dp.Decoded.TemplateAID, dp.Decoded.TemplateBID, dp.Decoded.ConjunctionID, dec->Num);
+                const int32_t* idd = reinterpret_cast<const int32_t*>(dec->Data);
+                for (int32_t k = 0; idd && k < dec->Num && k < 32; ++k)
+                {
+                    logf("[wireprobe] 5-int WordIDs[%d]=%d", k, idd[k]);
+                }
+                std::wstring err;
+                if (read_engine_fstring(dp.OutError, err))
+                {
+                    logf("[wireprobe] 5-int decode error string: '%s'", w2a(err.c_str()).c_str());
+                }
+                if (dp.OutError.Data)
+                {
+                    Unreal::FMemory::Free(dp.OutError.Data);
+                }
+            }
+        }
+    }
+
     // Step 2: inject a synthetic word.
     const std::wstring probe = L"FreeTextMessages self-test " + std::to_wstring(m_inject_counter);
     int32_t word_id = 0;
@@ -1913,6 +2014,74 @@ void FreeTextMessages::run_self_test()
         return;
     }
     logf("[selftest] step2 injected id=%d text='%s' (session-only, in memory)", word_id, w2a(probe.c_str()).c_str());
+
+    // [wordprobe] director Q1-Q2: re-read the Words array post-injection. Confirm the
+    // synthetic entry persisted (its ID + index) and dump the ID space: are real IDs
+    // sequential indices (Words[i].ID == i)? Is the append index free?
+    {
+        auto* words_raw = reinterpret_cast<uint8_t*>(m_dictionary) + OFF_DICT_WORDS;
+        void* wdata = *reinterpret_cast<void**>(words_raw);
+        int32_t wnum = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 8);
+        int32_t wmax = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(words_raw) + 12);
+        if (validate_game_array("wordprobe:Words", wdata, wnum, wmax))
+        {
+            auto* words = static_cast<WordEntry*>(wdata);
+            logf("[wordprobe] Words num=%d max=%d", wnum, wmax);
+            for (int32_t i = 0; i < 3 && i < wnum; ++i)
+                logf("[wordprobe]   Words[%d].ID=%d", i, words[i].ID);
+            for (int32_t i = wnum - 3; i < wnum; ++i)
+                if (i >= 0)
+                    logf("[wordprobe]   Words[%d].ID=%d", i, words[i].ID);
+            bool seq = true;
+            for (int32_t i = 0; i < wnum; ++i)
+                if (words[i].ID != i)
+                {
+                    seq = false;
+                    logf("[wordprobe]   first NON-sequential: Words[%d].ID=%d (expected %d)", i, words[i].ID, i);
+                    break;
+                }
+            logf("[wordprobe] IDs sequential (Words[i].ID==i): %s", seq ? "YES" : "NO");
+            for (int32_t i = 0; i < wnum; ++i)
+                if (words[i].ID < 0)
+                    logf("[wordprobe] synthetic PERSISTED: index=%d ID=%d", i, words[i].ID);
+        }
+    }
+
+    // [wordprobe] director Q3: DecodeMessage's validation boundary. Decode
+    // [9,-1,-1,W,-1] for candidate W and log which values are accepted/rejected, to
+    // pin the exact check (id >= -1? a range check?) that rejects -1000001.
+    {
+        const int32_t candidates[] = { -1000001, -2, -1, 0, 1, 420, 421, 422, 1000000 };
+        for (int32_t w : candidates)
+        {
+            if (!m_fn_decode)
+            {
+                log("[wordprobe] boundary ABORT: DecodeMessage not resolved.");
+                break;
+            }
+            int32_t shape[5] = { 9, -1, -1, w, -1 };
+            std::vector<uint8_t> pbuf(sizeof(DecodeParms) + 8, 0);
+            DecodeParms& dp = *reinterpret_cast<DecodeParms*>(pbuf.data());
+            dp.Message.Data = shape;
+            dp.Message.Num = 5;
+            dp.Message.Max = 5;
+            if (!seh_process_event(m_static_cdo, m_fn_decode, &dp))
+            {
+                logf("[wordprobe] boundary W=%d: exception 0x%08x", w, g_last_exception_code);
+                continue;
+            }
+            const auto* dec = reinterpret_cast<const Unreal::FArrayI32*>(&dp.Decoded.WordIDs);
+            std::wstring err;
+            read_engine_fstring(dp.OutError, err);
+            logf("[wordprobe] boundary W=%d: TA=%d TB=%d Conj=%d WordIDs num=%d err='%s'",
+                 w, dp.Decoded.TemplateAID, dp.Decoded.TemplateBID, dp.Decoded.ConjunctionID,
+                 dec->Num, w2a(err.c_str()).c_str());
+            if (dp.OutError.Data)
+            {
+                Unreal::FMemory::Free(dp.OutError.Data);
+            }
+        }
+    }
 
     // Step 3: encode.
     std::vector<int32_t> ints;
@@ -1942,6 +2111,17 @@ void FreeTextMessages::run_self_test()
     dparms.Message.Data = ints.data();
     dparms.Message.Num = static_cast<int32_t>(ints.size());
     dparms.Message.Max = static_cast<int32_t>(ints.size());
+    // [wireprobe] log the exact parms buffer handed to DecodeMessage for the encode-output
+    // case (pointer, Num, every element) to verify the marshal itself is not the problem.
+    logf("[wireprobe] step4 decode RAW parms: dparms=%p Message.Data=%p Num=%d Max=%d",
+         &dparms, dparms.Message.Data, dparms.Message.Num, dparms.Message.Max);
+    {
+        const int32_t* msg_elems = reinterpret_cast<const int32_t*>(dparms.Message.Data);
+        for (int32_t i = 0; msg_elems && i < dparms.Message.Num && i < 32; ++i)
+        {
+            logf("[wireprobe] step4 RAW Message[%d]=%d", i, msg_elems[i]);
+        }
+    }
     if (!seh_process_event(m_static_cdo, m_fn_decode, &dparms))
     {
         logf("[selftest] ABORT: DecodeMessage raised exception 0x%08x.", g_last_exception_code);
