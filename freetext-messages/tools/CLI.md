@@ -1,10 +1,11 @@
 # ftm-cli — FreeTextMessages local dev/test CLI
 
 > **WARNING — LOCAL DEV/TEST TOOL ONLY.** This is not a user-facing feature
-> and is not part of the released mod's user surface. The game IGNORES
-> OS-synthesized mouse/keyboard input (SendInput/PostMessage-class input
-> reaches nothing), so this CLI exists to operate the game at the engine
-> level through its own UFUNCTIONs. The named pipe and `mpms_post` are
+> and is not part of the released mod's user surface. OS-synthesized input
+> was not a reliable way to drive the game (synthetic mouse UI automation
+> never worked reliably, cause unpinned; the mod's keybinds do respond to
+> injected scan codes), so this CLI operates the game through its own
+> UFUNCTIONs instead. The named pipe and `mpms_post` are
 > local testing controls: an end user must not be surprised by persistent
 > posts.
 
@@ -55,7 +56,7 @@ dispatch. Unknown commands return `ERR unknown command '<name>'`.
 | `continue` | Engine-level Continue: `CanContinue` check, then invokes the start-menu Continue button's bound handler (`WBP_StartMenu3-0_C`); falls back to `DG_DebugRestartLevel` if the delegate is missing. | `continue: cancontinue=N button=0x.. handler_rc=true/false` (+ ensure-save/restart diagnostics on failure) |
 | `mpms_post <text>` | Posts `<text>` as a ground message: refreshes dictionary pointers, re-injects the synthetic word fresh, runs the post path (Tier A `TryToPostMessage` + Tier B console). | Post summary with per-tier results |
 | `my_messages` | Kicks an async backend fetch (console command `DG.Debug.MPMS.GetPlayerMessages`, captured by the pump) and calls `RefreshMessages` on any already-spawned MP widgets. | Per-class instance counts + `refreshed=N`; see limitations — the panel is normally not spawned, so `refreshed=0`. |
-| `key <FKey> <press\|release> <controllerId>` | Presence-check ONLY for `DG_TestsFunctionLibrary::SimulateInputKey` — CONFIRMED a shipping stub in this build (invoking it returns rc=true but produces zero observable effect; no key event reaches the game, verified via t38); the command never invokes it. | `key: SimulateInputKey present ParmsSize=0x..` or an ERR |
+| `key <FKey> <press\|release> <controllerId>` | Presence-check ONLY for `DG_TestsFunctionLibrary::SimulateInputKey` — CONFIRMED a shipping stub in this build (invoking it returns rc=true but produces zero observable effect, verified via t38); the command never invokes it. | `key: SimulateInputKey present ParmsSize=0x..` or an ERR |
 | `probe <substr>` | Diagnostic: lists live objects whose full name contains `<substr>` (max 12 shown) — widget discovery. | Match count + full names |
 | `msgs` | Prints the decoded message list captured by the previous `my_messages` fetch (dictionary-resolved word IDs). | Capture log, or `msgs: no capture yet (run my_messages first, ...)` |
 | `hud` | Reachability probe: PlayerController → `GetHUD` → raw HUD UI refs; scans for a zero-arg "open Multiplayer" UFunction and calls it if found. | HUD name, `pc=`, `GetHUD=`, ref dumps, candidate fn names + `CALLED rc=` |
@@ -76,18 +77,18 @@ dispatch. Unknown commands return `ERR unknown command '<name>'`.
 ## The no-OS-input rule
 
 Operate the game via these engine-level calls (`continue`, `mpms_post`,
-`my_messages`, ...), never via OS-synthesized input. The game ignores
-synthetic OS input — that is exactly why this CLI exists. (`key2` is an
-engine-level `SimulateInputKey` call, not OS input.)
+`my_messages`, ...), never via OS-synthesized input. Synthetic OS input
+was not a reliable way to drive the game — mouse UI automation never
+worked reliably (cause unpinned) — which is exactly why this CLI exists.
+(`key2` is an engine-level `SimulateInputKey` call, not OS input.)
 
 ## Known limitations
 
 - `SimulateInputKey` is CONFIRMED a shipping stub in this build: invoking
-  it returns rc=true but produces zero observable effect — no key event
-  reaches the game (verified via t38). So `key` is presence-check only,
-  `key2` (which invokes it) is effectively inert / presence-shape-only,
-  and the reliable engine-level operations are `continue` / `mpms_post` /
-  `my_messages`.
+  it returns rc=true but produces zero observable effect (verified via
+  t38). So `key` is presence-check only, `key2` (which invokes it) is
+  effectively inert / presence-shape-only, and the reliable engine-level
+  operations are `continue` / `mpms_post` / `my_messages`.
 - The MY MESSAGES panel CANNOT be opened from the mod (UI wall: the
   widgets are not pre-spawned, and the open handler is a Blueprint/input
   binding). `my_messages` therefore returns `refreshed=0` in practice and

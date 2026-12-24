@@ -137,9 +137,11 @@ MESSAGES.
 `tools/CLI.md` documents `tools/ftm-cli.ps1` + the named pipe
 (`\\.\pipe\DGFreeTextCLI`) used to drive a running session at the engine
 level (post, fetch messages, widget probes). **LOCAL DEV/TEST TOOL ONLY** —
-the game ignores OS-synthesized mouse/keyboard input, so this CLI exists to
-operate the game through its own UFUNCTIONs. Packaging of this surface for
-release is a separate decision.
+OS-synthesized input was not a reliable way to drive the game (synthetic
+mouse UI automation never worked reliably, cause unpinned; the mod's
+keybinds do respond to injected scan codes), so this CLI operates the game
+through its own UFUNCTIONs. Packaging of this surface for release is a
+separate decision.
 
 ## Contents
 

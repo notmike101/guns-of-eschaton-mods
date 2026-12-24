@@ -316,8 +316,6 @@ never reliably moved the menus — the cause was never pinned down
 as an automation failure, not a proven exe behavior — while injected
 keyboard scan codes DID reach the mod's own keybinds (see §7). Any plan
 needing synthetic input to navigate the UI was therefore unreliable.
-That is what motivated the pivot to an engine-level CLI, which needs no
-synthetic input at all.
 This forced the pivot to a **named-pipe CLI that drives
 the game through its own UFUNCTIONs** (`tools/CLI.md`, `ftm-cli`): post,
 fetch, widget probes — all engine-level, no OS input.
@@ -336,8 +334,8 @@ The list panel could not be opened from the mod, by any route tried:
   (`WBP_CommonUILayout_C` under the GameInstance) but not the unspawned
   panel instance — layout ≠ live widget.
 - `DG_TestsFunctionLibrary::SimulateInputKey` is a **confirmed shipping
-  stub**: invoking it returns rc=true with zero observable effect (no key
-  event reaches the game; verified twice via the CLI `key`/`key2` commands).
+  stub**: invoking it returns rc=true with zero observable effect
+  (verified twice via the CLI `key`/`key2` commands).
 
 Therefore visual verification of a posted message is human-only (pause →
 Multiplayer → MY MESSAGES) or via the F9 self-test; the CLI can prove the
