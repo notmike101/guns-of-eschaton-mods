@@ -6,6 +6,10 @@ The interface for interacting with a running **Guns of Eschaton** session during
   install, verification). Client helper: `tools/dgctl.ps1`.
 - This document REPLACES `tools/CLI.md` (the FreeTextMessages-era dev CLI).
 
+## Design status — interaction model
+
+The interaction tier is a **closed registry** of promotion-gated per-function adapters (`do <adapter>`), retained deliberately for automated-testing use: reliability, verifiability (the §6 promotion gate only fits named adapters), safety (no arbitrary calls into the §8 walls), and honesty (only operations proven on this build are exposed). A generic `call <obj> <fn> [args]` / `activate <widget>` dispatch surface was evaluated and **rejected**: undefined argument-marshaling / parameter-typing semantics, an unproven general `activate` primitive (only `enter_world`'s delegate activation is partial evidence), and no fit with the promotion gate or the §8 walls. New operations land as promotion-gated adapters (§6) and become supported only after a live re-verification pass.
+
 ## 1. What it is + prerequisites
 
 The mod exposes a named pipe inside the game process. The pipe worker thread
