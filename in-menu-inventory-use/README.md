@@ -1,5 +1,14 @@
 # In-Menu Inventory Use — UE4SS C++ mod for Guns of Eschaton
 
+> **Deprecated as of hotfix 1.1.1.0 (2026-12-24).** Guns of Eschaton now uses
+> inventory items natively: the hotfix lets you "equip items directly from the
+> inventory" and "quickly use Buffs and Recollections from the inventory and
+> the Belt: press U on keyboard or L3 on gamepad"
+> (https://store.steampowered.com/news/app/3734220/view/476982216526661780).
+> This mod verifies Steam build 27573955 at attach time and stays inactive on
+> any other build. The folder is kept for reference only: never build, install,
+> or redeploy it.
+
 Open the inventory and double-click an item icon with the left mouse button:
 the menu closes so the character performs the normal use action. Targeted items
 may still need aiming or confirmation; host-only items stay host-only. Single
