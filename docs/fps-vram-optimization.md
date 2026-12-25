@@ -4,8 +4,10 @@
 > RTX 3080 10 GB) into the repo knowledgebase, because the fps-fix working directory
 > (`D:/guns-of-eschaton/mods/fps-fix/`) is being cleaned up and this document exists in
 > no git branch/commit. Related knowledge: `DIP-REPORT.md` + corrected `INVESTIGATION.md`
-> live on git branch `fps-fix` @ fe1315f; the FreeTextMessages abandonment story
-> (`INVESTIGATION.md`) on branch `freetext-messages` @ 62e24433.
+> live on git branch `fps-fix` @ fe1315f; `GPU-VRAM-LEVERS.md` (same branch) is this
+> report's committed successor — it cites this report's §1.4 VRAM breakdown and §3
+> ordering rule. The FreeTextMessages abandonment story (`INVESTIGATION.md`) lives on
+> branch `freetext-messages` @ 62e24433.
 
 Companion to `DIP-REPORT.md` (the sub-30fps dip cause). This covers the ~8.8 GB VRAM
 question and every lever that touches dips, FPS, or VRAM. Same labeling convention:
