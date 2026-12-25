@@ -32,8 +32,11 @@ Prerequisites — ALL must hold or the pipe will not exist:
    menu** (the adapter drives the menu's Continue button).
 
 **Diagnosis:** pipe absent / `Connect` fails = mod not installed, not
-enabled, wrong game build, or the game is not running. There is no other
-silent failure mode: if the gate passes, the pipe exists.
+enabled, wrong game build, the game is not running, or pipe-server creation
+failed (precondition 3 — e.g. the pipe name is already held by another server
+instance). That last mode is logged, not silent: the worker logs `[dcc]
+CreateNamedPipe failed (err=...); retrying` and keeps retrying, so if the build
+gate passes but the pipe never appears, read `DGControlConsole.log` (§9).
 
 ## 2. Protocol
 

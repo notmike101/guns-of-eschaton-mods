@@ -12,6 +12,11 @@ if (-not $Cmd -or $Cmd.Count -eq 0) {
     exit 2
 }
 
+if ($TimeoutSec -lt 1 -or $TimeoutSec -gt 3600) {
+    Write-Host "usage error: -TimeoutSec must be an integer from 1 to 3600 (got $TimeoutSec)"
+    exit 2
+}
+
 $line = ($Cmd -join ' ')
 $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'DGControlCLI',
     [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
