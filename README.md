@@ -8,7 +8,7 @@ steps.
 
 | Mod | Description |
 | --- | --- |
-| [`in-menu-inventory-use`](in-menu-inventory-use/README.md) | Use a belt item with a double-click from the inventory menu. UE4SS C++ mod, no proxy DLL. |
+| [`in-menu-inventory-use`](in-menu-inventory-use/README.md) | **Deprecated as of hotfix 1.1.1.0** (the game added native inventory item use). Use a belt item with a double-click from the inventory menu. UE4SS C++ mod, no proxy DLL. |
 | [`dg-control-console`](dg-control-console/README.md) | Development/testing interface for agents and humans to interact with the game via a named pipe (`DGControlCLI`): read-only discovery + a closed registry of promotion-gated per-function adapters. UE4SS C++ mod, build-gated. |
 
 ## Repo conventions
