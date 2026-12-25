@@ -6,7 +6,7 @@ mod — it runs on UE4SS rather than replacing it. It exposes a named pipe
 game session during development and automated testing, through the engine's
 own reflection: discovery commands (read-only) plus a closed registry of
 promotion-gated per-function adapters. Protocol contract:
-`tools/DGControlConsole.md` (v2, repo root).
+`DGControlConsole.md`.
 
 ## Behavior
 

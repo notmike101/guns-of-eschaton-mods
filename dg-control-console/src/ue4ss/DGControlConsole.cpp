@@ -2,7 +2,7 @@
 // exposed as a named pipe (\\.\pipe\DGControlCLI) so automation agents can
 // drive a running game session through the engine's own reflection.
 //
-// Contract: tools/DGControlConsole.md (v2). Design rules enforced throughout:
+// Contract: dg-control-console/DGControlConsole.md. Design rules enforced throughout:
 //  - Build-gated: inert ("Unsupported game build. Mod inactive.") on any exe
 //    other than the exact verified build (PE TimeDateStamp + SizeOfImage in
 //    the constructor).

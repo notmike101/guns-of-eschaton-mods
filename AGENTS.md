@@ -37,9 +37,6 @@ install steps. Rules that follow from that:
   any vendored headers that are not tagged upstream that cannot be validated.
 - Retired artifacts stay on disk but are not tracked (e.g. `legacy/`):
   reference only — never build from or install them.
-- Shared dev/test tooling (scripts and their docs that serve the repo, not
-  a single mod) lives in the top-level `tools/` folder; mod files still
-  never go at the repo root.
 
 ## Creating mods: Vortex / Nexus Mods guidance
 

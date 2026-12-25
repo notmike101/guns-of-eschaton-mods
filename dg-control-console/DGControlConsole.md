@@ -2,9 +2,9 @@
 
 The interface for interacting with a running **Guns of Eschaton** session during development and automated testing, through the **DGControlConsole** UE4SS C++ mod — it runs on UE4SS rather than replacing it: read-only discovery commands plus a closed registry of promotion-gated per-function adapters. Used by agents and humans; an agent with no prior context can operate the game from this document alone.
 
-- Mod source/build: `dg-control-console/` (its `README.md` covers build,
-  install, verification). Client helper: `tools/dgctl.ps1`.
-- This document REPLACES `tools/CLI.md` (the FreeTextMessages-era dev CLI).
+- Mod source/build: this folder (see `README.md` for build,
+  install, verification). Client helper: `dgctl.ps1`.
+- This document REPLACES the retired FreeTextMessages-era dev CLI.
 
 ## Design status — interaction model
 
@@ -56,10 +56,10 @@ gate passes but the pipe never appears, read `DGControlConsole.log` (§9).
 - Server-side: the worker waits up to ~60 s for the game-thread pump to
   produce a result, then replies `ERR TIMEOUT waiting for game-thread pump`.
 
-Client helper — `tools/dgctl.ps1` (repo root):
+Client helper — `dgctl.ps1` (this folder):
 
 ```powershell
-.\tools\dgctl.ps1 [-TimeoutSec N] <command> [args...]
+.\dg-control-console\dgctl.ps1 [-TimeoutSec N] <command> [args...]
 ```
 
 Joins all arguments with spaces into one command line; connects with a 5 s
